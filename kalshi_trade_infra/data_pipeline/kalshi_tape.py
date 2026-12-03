@@ -42,6 +42,7 @@ KEEP = ("ticker", "event_ticker", "result", "status", "close_time", "open_time",
         "floor_strike", "cap_strike", "can_close_early")
 REFRESH_AGES = (1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60)  # tape days (days ago) whose unsettled results are re-read
 SETTLED = ("settled", "finalized", "determined")
+PAUSE_429_S = float(os.getenv("TAU_TAPE_429_PAUSE_S", "5"))
 
 
 class Client:
@@ -53,6 +54,7 @@ class Client:
         self.next = 0.0
         self.s = requests.Session()
         self.calls = 0
+        self.throttled = 0
 
     def get(self, path: str, params: Optional[Dict] = None) -> Dict:
         for attempt in range(10):
@@ -69,7 +71,12 @@ class Client:
                 time.sleep(2 + 2 * attempt)
                 continue
             if r.status_code == 429:
-                time.sleep(1.5 * (attempt + 1) + random.random())
+                # pause EVERY thread, not just this one: the collector box shares its IP with the
+                # BTC recorders and feature builders, which must win (2026-12-03: 429s in feature-1m)
+                with self.lock:
+                    self.throttled += 1
+                    self.next = max(self.next, time.time() + PAUSE_429_S * (attempt + 1))
+                time.sleep(random.random())
                 continue
             if r.status_code >= 500:
                 time.sleep(2 + attempt)
@@ -102,35 +109,61 @@ def log(*a) -> None:
     print(time.strftime("%H:%M:%S"), "[tape]", *a, flush=True)
 
 
-def _s3():
-    import boto3
-    return boto3.client("s3", region_name="us-east-1")
+class S3Store:
+    """Reads and writes the datalake with the box's credentials."""
+    readable = True
+
+    def __init__(self):
+        import boto3
+        self.s3 = boto3.client("s3", region_name="us-east-1")
+
+    def exists(self, key: str) -> bool:
+        try:
+            self.s3.head_object(Bucket=BUCKET, Key=key)
+            return True
+        except Exception:  # noqa: BLE001 - missing (or unreadable) = pull it
+            return False
+
+    def put(self, key: str, obj) -> None:
+        self.s3.put_object(Bucket=BUCKET, Key=key, Body=gzip.compress(json.dumps(obj, separators=(",", ":")).encode()))
+
+    def read(self, key: str):
+        return json.loads(gzip.decompress(self.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()))
 
 
-def _exists(s3, key: str) -> bool:
-    try:
-        s3.head_object(Bucket=BUCKET, Key=key)
-        return True
-    except Exception:  # noqa: BLE001 - missing (or unreadable) = pull it
+class PostStore:
+    """Write-only store for a credential-less helper instance: an S3 presigned POST scoped to the
+    desk prefix (backfills from a fresh IP). Nothing is readable, so every hour is pulled."""
+    readable = False
+
+    def __init__(self, post: Dict):
+        self.url, self.fields = post["url"], post["fields"]
+
+    def exists(self, key: str) -> bool:
         return False
 
+    def put(self, key: str, obj) -> None:
+        body = gzip.compress(json.dumps(obj, separators=(",", ":")).encode())
+        for attempt in range(5):
+            r = requests.post(self.url, data=dict(self.fields, key=key), files={"file": (key, body)}, timeout=120)
+            if r.status_code < 300:
+                return
+            time.sleep(2 + 2 * attempt)
+        raise RuntimeError("presigned post %s: %s %s" % (key, r.status_code, r.text[:200]))
 
-def _put(s3, key: str, obj) -> None:
-    s3.put_object(Bucket=BUCKET, Key=key, Body=gzip.compress(json.dumps(obj, separators=(",", ":")).encode()))
-
-
-def _read(s3, key: str):
-    return json.loads(gzip.decompress(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()))
+    def read(self, key: str):
+        raise KeyError(key)
 
 
 def slice_key(day: str, hour: int) -> str:
     return "%s/tape/date=%s/%02d.json.gz" % (PREFIX, day, hour)
 
 
-def pull_hour(cl: Client, s3, day: str, hour: int, cutoff_ts: Optional[float]) -> int:
+def pull_hour(cl: Client, s3, day: str, hour: int, cutoff_ts: Optional[float]):
+    """(rows stored, tickers) for one UTC hour; (-1, None) when the file exists, (0, None) on error."""
     key = slice_key(day, hour)
-    if _exists(s3, key):
-        return -1
+    if s3.exists(key):
+        return -1, None
     t0 = int(datetime.fromisoformat(day + "T00:00:00+00:00").timestamp()) + hour * 3600
     path = "/historical/trades" if (cutoff_ts and t0 + 3600 <= cutoff_ts) else "/markets/trades"
     rows: List[List] = []
@@ -144,7 +177,7 @@ def pull_hour(cl: Client, s3, day: str, hour: int, cutoff_ts: Optional[float]) -
         pages += 1
         if "_err" in d:
             log("ERR", day, hour, path, d)
-            return 0   # no file: the next run retries this hour
+            return 0, None   # no file: the next run retries this hour
         for t in d.get("trades") or []:
             tk = t.get("ticker") or ""
             if tk.startswith(SKIP):
@@ -156,8 +189,8 @@ def pull_hour(cl: Client, s3, day: str, hour: int, cutoff_ts: Optional[float]) -
         cursor = d.get("cursor")
         if not cursor or not d.get("trades"):
             break
-    _put(s3, key, {"rows": rows, "skipped": skipped, "pages": pages, "path": path})
-    return len(rows)
+    s3.put(key, {"rows": rows, "skipped": skipped, "pages": pages, "path": path})
+    return len(rows), {r[0] for r in rows}
 
 
 def markets_for(cl: Client, tickers: Iterable[str], threads: int = 4) -> Dict[str, Dict]:
@@ -191,25 +224,26 @@ def day_tickers(s3, day: str) -> List[str]:
     tick = set()
     for h in range(24):
         try:
-            tick.update(r[0] for r in _read(s3, slice_key(day, h))["rows"])
+            tick.update(r[0] for r in s3.read(slice_key(day, h))["rows"])
         except Exception:  # noqa: BLE001 - a missing hour is retried by the next run
             pass
     return sorted(tick)
 
 
-def refresh_markets(cl: Client, s3, day: str) -> Dict:
-    """Create or update the day's markets file; only unsettled tickers are re-read."""
+def refresh_markets(cl: Client, s3, day: str, tickers: Optional[Iterable[str]] = None) -> Dict:
+    """Create or update the day's markets file; only unsettled tickers are re-read. A write-only
+    store passes the day's tickers in (it cannot read the hour files back)."""
     key = "%s/markets/date=%s.json.gz" % (PREFIX, day)
     have: Dict[str, Dict] = {}
-    if _exists(s3, key):
-        have = _read(s3, key)
-    want = day_tickers(s3, day)
+    if s3.readable and s3.exists(key):
+        have = s3.read(key)
+    want = sorted(tickers) if tickers is not None and not s3.readable else day_tickers(s3, day)
     todo = [t for t in want if t not in have or not settled(have[t])]
     if not todo:
         return dict(day=day, tickers=len(want), refreshed=0, unsettled=0)
     got = markets_for(cl, todo)
     have.update(got)
-    _put(s3, key, have)
+    s3.put(key, have)
     uns = sum(1 for t in want if t not in have or not settled(have[t]))
     return dict(day=day, tickers=len(want), refreshed=len(todo), unsettled=uns)
 
@@ -236,35 +270,39 @@ def day_range(spec: str) -> List[str]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", help="YYYY-MM-DD[:YYYY-MM-DD]; default yesterday (UTC)")
-    ap.add_argument("--rate", type=float, default=float(os.getenv("TAU_TAPE_RATE", "8")))
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--rate", type=float, default=float(os.getenv("TAU_TAPE_RATE", "3")))
+    ap.add_argument("--threads", type=int, default=int(os.getenv("TAU_TAPE_THREADS", "2")))
     ap.add_argument("--no-refresh", action="store_true")
     ap.add_argument("--newest-first", action="store_true", help="backfill the most recent days first")
+    ap.add_argument("--post-json", help="write through this presigned POST (JSON {url, fields}) instead of S3 creds")
     a = ap.parse_args()
     today = datetime.now(timezone.utc).date()
     days = day_range(a.days) if a.days else [(today - timedelta(days=1)).isoformat()]
     if a.newest_first:
         days = days[::-1]
     cl = Client(a.rate)
-    s3 = _s3()
+    s3 = PostStore(json.load(open(a.post_json))) if a.post_json else S3Store()
     cut = cutoff(cl)
     log("start days", days[0], "..", days[-1], "rate", a.rate, "historical cutoff", cut)
     t0 = time.time()
     for day in days:
         jobs = list(range(24))
         with ThreadPoolExecutor(a.threads) as ex:
-            n = list(ex.map(lambda h: pull_hour(cl, s3, day, h, cut), jobs))
-        log("day", day, "rows", sum(x for x in n if x > 0), "hours pulled", sum(1 for x in n if x >= 0), "calls", cl.calls)
-        log("markets", refresh_markets(cl, s3, day))
+            res = list(ex.map(lambda h: pull_hour(cl, s3, day, h, cut), jobs))
+        n = [r[0] for r in res]
+        tick = set().union(*[r[1] for r in res if r[1]])
+        log("day", day, "rows", sum(x for x in n if x > 0), "hours pulled", sum(1 for x in n if x >= 0),
+            "failed", sum(1 for x in n if x == 0), "calls", cl.calls, "throttled", cl.throttled)
+        log("markets", refresh_markets(cl, s3, day, tick))
     if not a.no_refresh:
         for age in REFRESH_AGES:
             d = (today - timedelta(days=age)).isoformat()
-            if d in days or not _exists(s3, slice_key(d, 0)):
+            if d in days or not s3.readable or not s3.exists(slice_key(d, 0)):
                 continue
             log("refresh", refresh_markets(cl, s3, d))
     ser = cl.get("/series", {})
     if "_err" not in ser:
-        _put(s3, PREFIX + "/series.json.gz", {s["ticker"]: s.get("category") for s in ser.get("series") or [] if s.get("ticker")})
+        s3.put(PREFIX + "/series.json.gz", {s["ticker"]: s.get("category") for s in ser.get("series") or [] if s.get("ticker")})
     log("done in %.0fs, %d calls" % (time.time() - t0, cl.calls))
 
 

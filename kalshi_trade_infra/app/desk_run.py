@@ -183,7 +183,14 @@ def account_and_tally(user_id: int):
         key = get_kalshi_key(cur, user_id)
         if key is not None:
             creds = kalshi_account.credentials_from_row(user_id, key)
-            acct = book.account_values(common.api_get_auth(BALANCE_PATH, credentials=creds) or {})
+            for attempt in range(6):   # the live pilot shares this key's rate limit: back off, never hammer
+                try:
+                    acct = book.account_values(common.api_get_auth(BALANCE_PATH, credentials=creds) or {})
+                    break
+                except RuntimeError as e:
+                    if "429" not in str(e) or attempt == 5:
+                        raise
+                    time.sleep(2.0 * (attempt + 1))
     except Exception as e:  # noqa: BLE001
         log("balance failed: %r" % e)
     return acct, tally
