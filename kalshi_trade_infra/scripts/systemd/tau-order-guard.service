@@ -1,0 +1,10 @@
+[Unit]
+Description=Order guard (app.order_guard_run): every 20s compare the account's resting orders on all Kalshi shards with what our live paths think is resting; report ghosts (observe) or cancel them (TAU_ORDER_GUARD_ENFORCE=1), and turn the kill switch on when cancels do not land. Runs on the WEB box; each run lasts 55 min.
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=/opt/kalshi
+MemoryMax=256M
+TimeoutStopSec=60
+KillSignal=SIGTERM
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; [ -f /opt/kalshi/.env.alerts ] && . /opt/kalshi/.env.alerts; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.order_guard_run >> /opt/kalshi/logs/order_guard.log 2>&1'

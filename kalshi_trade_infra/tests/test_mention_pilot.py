@@ -651,3 +651,46 @@ def test_no_exit_once_kalshi_stops_trading_the_market(world):
     _held(store, ex, H + "-EPST", ask=0.01, status="closed")   # decided, waiting to settle: 409 market_inactive
     pilot.step()
     assert not [b for b in ex.placed if b["client_order_id"].startswith(mp.EXIT_PREFIX)]
+
+
+# -- the shared execution kill switch -------------------------------------------------------------
+
+def test_kill_switch_off_quotes_as_usual(world):
+    pilot, store, ex, clock = world
+    pilot.kill = lambda: False
+    ex.markets = {E + "-CHINA": market(E + "-CHINA", 0.20, 0.30)}
+    go_live(pilot, ex, clock)
+    pilot.step()
+    assert len(ex.placed) == 1 and not pilot.killed
+
+
+def test_kill_switch_on_pulls_asks_through_the_normal_cancel_and_posts_none(world):
+    pilot, store, ex, clock = world
+    switch = {"on": False}
+    pilot.kill = lambda: switch["on"]
+    ex.markets = {E + "-CHINA": market(E + "-CHINA", 0.20, 0.30), E + "-WALL": market(E + "-WALL", 0.40, 0.45)}
+    go_live(pilot, ex, clock)
+    pilot.step()
+    assert len(ex.placed) == 2
+    switch["on"] = True
+    clock["t"] += 30
+    pilot.step()
+    assert sorted(ex.cancelled) == ["o1", "o2"] and not pilot.resting and pilot.killed
+    assert all(o["status"] == "cancelled" for o in store.ords.values())   # rows stay consistent
+    clock["t"] += 60
+    pilot.step()
+    assert len(ex.placed) == 2                                             # nothing new while on
+    switch["on"] = False
+    clock["t"] += 60
+    pilot.step()
+    assert len(ex.placed) == 4 and not pilot.killed                        # quotes again once off
+
+
+def test_kill_switch_on_still_runs_exits(world):
+    pilot, store, ex, clock = world
+    pilot.kill = lambda: True
+    _held(store, ex, H + "-EPST", ask=0.01)
+    pilot.open_cost = pilot._open_cost()
+    pilot.step()
+    exits = [b for b in ex.placed if b["client_order_id"].startswith(mp.EXIT_PREFIX)]
+    assert len(exits) == 1 and exits[0]["ticker"] == H + "-EPST"
