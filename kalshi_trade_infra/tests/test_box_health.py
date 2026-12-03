@@ -116,3 +116,12 @@ def test_oom_lines_keep_only_killer_lines():
         stdout = "noise\nOut of memory: Killed process 4242 (python) total-vm:3G\noom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/system.slice/kalshi-tick-archiver.service\n"
     got = bh.oom_lines(0, run=lambda *a, **k: R())
     assert len(got) == 2 and "Killed process" in got[0]
+
+
+def test_page_cache_at_the_cap_is_not_a_memory_problem_but_anon_is():
+    u = {"Id": "kalshi-tick-recorder.service", "ActiveState": "active", "Result": "success",
+         "MemoryCurrent": str(700 * 2 ** 20), "MemoryMax": str(700 * 2 ** 20)}
+    assert bh.unit_problems(u, 700 * 2 ** 20, anon=200 * 2 ** 20) == []
+    got = bh.unit_problems(u, 700 * 2 ** 20, anon=680 * 2 ** 20)
+    assert got and "anon" in got[0][2]
+    assert bh.unit_problems(u, 700 * 2 ** 20)          # no memory.stat: falls back to current/peak
