@@ -1,0 +1,334 @@
+"""Prop desk structural scan: who loses on Kalshi, cell by cell, from the public trade tape.
+
+Method (the one that found the mention YES-seller, generalised): every trade print has a taker who
+paid the print price and a maker on the other side. Once the market settles, the maker's gross P&L
+on that print is (taker price - taker payout) per contract. Sum it over a well-defined cell of prints
+(series x taker side x price band x time to close x state flags) and you know whether resting on
+the other side of that flow made money, before any model or LLM is involved.
+
+Cells (all ex-ante, readable from the public tape at the print's time):
+- side    taker bought YES ("yes") or NO ("no")
+- band    the taker's price (YES price for "yes", NO price for "no"), BANDS edges
+- ttc     hours from the print to the market's ex-ante end: expected_expiration_time when it is
+          earlier than close_time, else close_time ("past" once that time has gone by). Never the
+          raw close_time of an early-closing market: settled rows carry the ACTUAL close, so "last
+          15 minutes before close" would mean "the game was about to end", a look-ahead (#839).
+- live    "live" once any market of the event printed >= 90c right after a print < 70c in that
+          market (the mention trigger, generalised: something in the event just got decided);
+          "pre" before that (within the same tape day; a day that starts live is caught by its jump)
+- move    the market's price 5 minutes earlier vs this print: "chase" (taker buys in the direction
+          of a >= 10c move), "fade" (against it), "flat"
+- size    print size <= 10 contracts ("small") or more ("large")
+
+Money: maker net per contract = gross - maker fee at our size (QTY contracts, cent-ceiled per order,
+1.75% schedule, charged everywhere to stay conservative) - IMPROVE_C (we would have to improve the
+book by a cent to be first in the queue; the prints show the price the old best maker got).
+
+Statistics are event-clustered (an event's markets settle together, so prints are not independent):
+    m = sum(net) / sum(n)    var = sum_e (net_e - m n_e)^2 * k/(k-1) / sum(n)^2
+which only needs per-event sums, so the daily cell files are additive across tape days.
+
+Leads: discovery = events first seen before the holdout cut, holdout = after. A lead needs
+discovery m > 0 with Benjamini-Hochberg q <= FDR over every tested cell, at least MIN_EV_DISC
+discovery events, and a holdout with the same sign, t >= HOLD_T and MIN_EV_HOLD events. Every lead
+is frozen into the ledger with its first-seen date; its forward number is the same cell on events
+first seen after that date, judged ONCE at FORWARD_JUDGE_EVENTS events.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+BANDS = [0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95, 1.0001]
+BAND_LABELS = ["00-05", "05-10", "10-20", "20-35", "35-50", "50-65", "65-80", "80-90", "90-95", "95-100"]
+TTC = [-1e12, 0.0, 0.25, 1.0, 4.0, 24.0, 72.0, 1e12]
+TTC_LABELS = ["past", "<15m", "15m-1h", "1-4h", "4-24h", "1-3d", "3d+"]
+QTY = 3
+MAKER_RATE = 0.0175
+IMPROVE_C = 0.01
+JUMP_C = 0.10
+JUMP_S = 300
+TRIG_HI, TRIG_LO = 0.90, 0.70
+SMALL = 10
+
+CELL_DIMS = ["side", "band", "ttc", "live", "move", "size"]
+# Views tested by the scan: grouping level x the cell dimensions kept. Fixed in advance; every view
+# counts toward the BH correction.
+VIEWS: List[Tuple[str, Tuple[str, ...]]] = [
+    (g, dims)
+    for g in ("category", "series")
+    for dims in (
+        ("side", "band"),
+        ("side", "band", "ttc"),
+        ("side", "band", "live"),
+        ("side", "band", "move"),
+        ("side", "band", "size"),
+        ("side", "band", "ttc", "live"),
+    )
+]
+MIN_EV_DISC = 30
+MIN_EV_HOLD = 15
+HOLD_T = 1.5
+FDR = 0.10
+FORWARD_JUDGE_EVENTS = 60
+ALPHA = 0.05
+
+
+def small_size_fee(p: np.ndarray, qty: int = QTY) -> np.ndarray:
+    """Per-contract maker fee for one order of `qty` at price p (Kalshi ceils each order to the cent)."""
+    raw = MAKER_RATE * qty * p * (1.0 - p) * 100.0
+    return np.ceil(np.round(raw, 6)) / 100.0 / qty
+
+
+def _ts(s) -> Optional[float]:
+    if not s:
+        return None
+    try:
+        return pd.Timestamp(s).timestamp()
+    except Exception:
+        return None
+
+
+def result_value(m: Dict) -> Optional[float]:
+    """YES payout in dollars for a settled market (None while unsettled). 'scalar' pays its value."""
+    r = (m.get("result") or "").lower()
+    if r == "yes":
+        return 1.0
+    if r == "no":
+        return 0.0
+    if r == "scalar":
+        v = m.get("settlement_value_dollars")
+        if v is None and m.get("settlement_value") is not None:
+            v = float(m["settlement_value"]) / 100.0
+        return float(v) if v is not None else None
+    return None
+
+
+def ex_ante_end(m: Dict) -> Optional[float]:
+    """The end time a trader could see when the market was listed (see the ttc note above)."""
+    c = _ts(m.get("close_time"))
+    e = _ts(m.get("expected_expiration_time"))
+    if e is not None and (c is None or e < c):
+        return e
+    return c
+
+
+def tape_frame(rows) -> pd.DataFrame:
+    """Compact tape rows [ticker, ms, yes_price, count, taker_yes] (or a frame of them) -> sorted frame."""
+    df = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(list(rows), columns=["ticker", "ms", "p", "c", "ty"])
+    df = df[(df.ms > 0) & (df.c > 0) & (df.p > 0) & (df.p < 1)]
+    df["t"] = df.ms / 1000.0
+    return df.sort_values(["ticker", "t"], kind="mergesort").reset_index(drop=True)
+
+
+def _cat(codes: np.ndarray, labels: List[str]) -> pd.Categorical:
+    return pd.Categorical.from_codes(codes.astype(np.int8), categories=labels)
+
+
+def _map_cat(s: pd.Series, mapping: Dict) -> pd.Series:
+    """Map a (categorical) column through a dict and keep it categorical: one string per category,
+    never one per print (a busy day is millions of prints)."""
+    if not isinstance(s.dtype, pd.CategoricalDtype):
+        s = s.astype("category")
+    cats = s.cat.categories
+    new = pd.Series([mapping.get(c) for c in cats], index=range(len(cats)), dtype=object)
+    codes = s.cat.codes.values
+    vals = pd.Categorical(new.values)
+    out_codes = np.where(codes >= 0, vals.codes[np.clip(codes, 0, None)] if len(cats) else -1, -1)
+    return pd.Series(pd.Categorical.from_codes(out_codes, categories=vals.categories), index=s.index)
+
+
+def add_state(df: pd.DataFrame, event_of: Dict[str, str]) -> pd.DataFrame:
+    """Ex-ante state flags for every print (needs the whole tape day, sorted by ticker then time)."""
+    df = df.copy()
+    df["event"] = _map_cat(df.ticker, event_of)
+    df = df[df.event.notna()].reset_index(drop=True)
+    # move: price JUMP_S seconds earlier in the same market (last print at or before t - JUMP_S)
+    prev_p = np.full(len(df), np.nan)
+    trig_t = {}
+    tv, pv = df.t.values, df.p.values
+    for tk, idx in df.groupby("ticker", sort=False, observed=True).indices.items():
+        t = tv[idx]
+        p = pv[idx]
+        j = np.searchsorted(t, t - JUMP_S, side="right") - 1
+        ok = j >= 0
+        prev_p[idx[ok]] = p[j[ok]]
+        # mention-style trigger: first print >= 90c right after a print < 70c
+        hit = np.nonzero((p[1:] >= TRIG_HI) & (p[:-1] < TRIG_LO))[0]
+        if len(hit):
+            ev = event_of.get(tk)
+            ts = t[hit[0] + 1]
+            if ev is not None and (ev not in trig_t or ts < trig_t[ev]):
+                trig_t[ev] = ts
+    move = pv - prev_p
+    ty = df.ty.values == 1
+    toward = np.where(ty, move, -move)  # taker's direction: +move for a YES buyer
+    flat = np.isnan(move) | (np.abs(move) < JUMP_C)
+    df["move"] = _cat(np.where(flat, 0, np.where(toward > 0, 1, 2)), ["flat", "chase", "fade"])
+    trig = np.array([trig_t.get(e, np.inf) for e in df.event.cat.categories], dtype=float)
+    ev_trig = trig[df.event.cat.codes.values] if len(trig) else np.full(len(df), np.inf)
+    df["live"] = _cat((tv > ev_trig).astype(int), ["pre", "live"])
+    return df
+
+
+def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict[str, str]) -> Tuple[pd.DataFrame, List[str]]:
+    """Per (event, cell) sums for prints whose market has settled. Returns (cells, unsettled tickers)."""
+    y = {tk: result_value(m) for tk, m in markets.items()}
+    close = {tk: _ts(m.get("close_time")) for tk, m in markets.items()}
+    anchor = {tk: ex_ante_end(m) for tk, m in markets.items()}
+    df = df.copy()
+    if not isinstance(df.ticker.dtype, pd.CategoricalDtype):
+        df["ticker"] = df.ticker.astype("category")
+    cats = df.ticker.cat.categories
+    codes = df.ticker.cat.codes.values
+
+    def per_ticker(mapping: Dict) -> np.ndarray:
+        arr = np.array([np.nan if mapping.get(c) is None else mapping[c] for c in cats], dtype=float)
+        return arr[codes] if len(arr) else np.full(len(df), np.nan)
+
+    df["y"] = per_ticker(y)
+    unsettled = sorted(set(df.ticker[np.isnan(df.y.values)].astype(str)))
+    df["close"] = per_ticker(close)
+    df["anchor"] = per_ticker(anchor)
+    df = df[~np.isnan(df.y.values) & ~np.isnan(df.close.values) & (df.t.values <= df.close.values)]
+    if df.empty:
+        return pd.DataFrame(), unsettled
+    ev_cats = df.event.cat.categories
+    df["series"] = _map_cat(df.event, {e: e.split("-")[0] for e in ev_cats})
+    df["category"] = _map_cat(df.series, {s_: (category_of.get(s_) or "Unknown") for s_ in df.series.cat.categories})
+    ty = df.ty.values == 1
+    p = df.p.values
+    tcost = np.where(ty, p, 1.0 - p)
+    tpay = np.where(ty, df.y.values, 1.0 - df.y.values)
+    c = df.c.values
+    anc = np.where(np.isnan(df.anchor.values), df.close.values, df.anchor.values)
+    df["side"] = _cat(ty.astype(int), ["no", "yes"])
+    df["band"] = pd.cut(tcost, BANDS, labels=BAND_LABELS, right=False)
+    df["ttc"] = pd.cut((anc - df.t.values) / 3600.0, TTC, labels=TTC_LABELS, right=False)
+    df["size"] = _cat((c > SMALL).astype(int), ["small", "large"])
+    df["n"] = c
+    df["g"] = (tcost - tpay) * c
+    df["fee"] = small_size_fee(p) * c
+    df["tfee"] = np.ceil(np.round(0.07 * c * p * (1 - p) * 100, 6)) / 100
+    df["k"] = 1
+    df["t0"] = df.t
+    keys = ["category", "series", "event"] + CELL_DIMS
+    out = df.groupby(keys, observed=True, sort=False).agg(
+        n=("n", "sum"), g=("g", "sum"), fee=("fee", "sum"), tfee=("tfee", "sum"), k=("k", "sum"), t0=("t0", "min")
+    ).reset_index()
+    for k in keys:
+        out[k] = out[k].astype(str).astype("category")
+    return out, unsettled
+
+
+def _stats(g: pd.DataFrame) -> Dict:
+    """Event-clustered ratio stats; g has one row per event with n and net."""
+    n = g.n.values
+    net = g.net.values
+    k = len(g)
+    q = n.sum()
+    if k < 2 or q <= 0:
+        return dict(events=k, contracts=float(q), c=float("nan"), t=float("nan"))
+    m = net.sum() / q
+    r = net - m * n
+    se = math.sqrt((r * r).sum() * k / (k - 1)) / q
+    return dict(events=k, contracts=float(q), c=100 * m, t=(m / se) if se > 0 else float("inf"), usd=float(net.sum()))
+
+
+def spec_id(level: str, key: str, dims: Sequence[str], vals: Sequence[str]) -> str:
+    s = json.dumps([level, key, list(dims), list(vals)])
+    return hashlib.sha1(s.encode()).hexdigest()[:12]
+
+
+def _norm_sf(t: float) -> float:
+    return 0.5 * math.erfc(t / math.sqrt(2)) if np.isfinite(t) else 0.0
+
+
+def _agg_stats(ev: pd.DataFrame, keys: List[str]) -> pd.DataFrame:
+    """Vectorised event-clustered stats per group of event rows (n, net per event)."""
+    ev = ev.assign(nn=ev.n * ev.n, ss=ev.net * ev.net, ns=ev.n * ev.net, one=1)
+    a = ev.groupby(keys, observed=True).agg(events=("one", "sum"), q=("n", "sum"), s=("net", "sum"),
+                                            nn=("nn", "sum"), ss=("ss", "sum"), ns=("ns", "sum"), g=("g", "sum"))
+    m = a.s / a.q.where(a.q > 0)
+    rss = (a.ss - 2 * m * a.ns + m * m * a.nn).clip(lower=0)
+    k = a.events
+    se = np.sqrt(rss * k / (k - 1).where(k > 1)) / a.q.where(a.q > 0)
+    return pd.DataFrame({"events": k, "contracts": a.q, "c": 100 * m, "t": m / se.where(se > 0), "usd": a.s, "g": a.g})
+
+
+def scan(cells: pd.DataFrame, holdout_from: float, improve_c: float = IMPROVE_C) -> pd.DataFrame:
+    """Every view x group x cell with discovery and holdout stats, BH q values, and the lead flag."""
+    cells = cells.copy()
+    cells["net"] = cells.g - cells.fee - improve_c * cells.n
+    # one first-seen time per event, so an event is wholly discovery or wholly holdout
+    first = cells.groupby("event", observed=True).t0.min()
+    cells["hold"] = cells.event.map(first).astype(float).values >= holdout_from
+    out = []
+    for level, dims in VIEWS:
+        keys = [level] + list(dims)
+        ev = cells.groupby(keys + ["hold", "event"], observed=True).agg(n=("n", "sum"), net=("net", "sum"), g=("g", "sum")).reset_index()
+        for k in keys:  # plain strings: reindexing a categorical MultiIndex against another breaks
+            ev[k] = ev[k].astype(str)
+        d = _agg_stats(ev[~ev.hold], keys)
+        d = d[d.events >= MIN_EV_DISC]
+        if d.empty:
+            continue
+        h = _agg_stats(ev[ev.hold], keys).reindex(d.index)
+        allg = _agg_stats(ev, keys).reindex(d.index)
+        r = pd.DataFrame({
+            "level": level, "dims": "/".join(dims),
+            "d_events": d.events, "d_contracts": d.contracts, "d_c": d.c, "d_t": d.t,
+            "h_events": h.events.fillna(0), "h_contracts": h.contracts.fillna(0), "h_c": h.c, "h_t": h.t,
+            "gross_c": 100 * allg.g / allg.contracts,
+        }).reset_index()
+        r["group"] = r[level].astype(str)
+        r["cell"] = r[list(dims)].astype(str).agg("/".join, axis=1)
+        out.append(r[["level", "group", "dims", "cell", "d_events", "d_contracts", "d_c", "d_t",
+                      "h_events", "h_contracts", "h_c", "h_t", "gross_c"]])
+    if not out:
+        return pd.DataFrame()
+    R = pd.concat(out, ignore_index=True)
+    R["id"] = [spec_id(a, b, c.split("/"), e.split("/")) for a, b, c, e in zip(R.level, R.group, R.dims, R.cell)]
+    R["p"] = [_norm_sf(t) for t in R.d_t.fillna(0)]
+    R = R.sort_values("p").reset_index(drop=True)
+    m = len(R)
+    R["q"] = np.minimum.accumulate((R.p * m / (np.arange(m) + 1))[::-1])[::-1].clip(upper=1.0)
+    R["lead"] = (R.d_c > 0) & (R.q <= FDR) & (R.h_events >= MIN_EV_HOLD) & (R.h_c > 0) & (R.h_t >= HOLD_T)
+    return R.sort_values(["lead", "d_t"], ascending=[False, False]).reset_index(drop=True)
+
+
+def cell_mask(cells: pd.DataFrame, lead: Dict) -> pd.Series:
+    dims = lead["dims"].split("/")
+    vals = lead["cell"].split("/")
+    m = cells[lead["level"]] == lead["group"]
+    for d, v in zip(dims, vals):
+        m &= cells[d].astype(str) == v
+    return m
+
+
+def forward(cells: pd.DataFrame, lead: Dict, improve_c: float = IMPROVE_C) -> Dict:
+    """The frozen lead's cell on events first seen after it was frozen; one judgment at the target."""
+    first = cells.groupby("event", observed=True).t0.min()
+    sel = cells[cell_mask(cells, lead)].copy()
+    sel = sel[sel.event.map(first).astype(float).values >= lead["frozen_ts"]]
+    sel["net"] = sel.g - sel.fee - improve_c * sel.n
+    ev = sel.groupby("event", observed=True).agg(n=("n", "sum"), net=("net", "sum")).reset_index()
+    s = _stats(ev) if len(ev) else dict(events=0, contracts=0.0, c=float("nan"), t=float("nan"))
+    s["judge_at"] = FORWARD_JUDGE_EVENTS
+    if s["events"] < FORWARD_JUDGE_EVENTS:
+        s["verdict"] = "accumulating"
+    else:
+        s["verdict"] = "pass" if (s["c"] > 0 and _norm_sf(s["t"]) < ALPHA) else "fail"
+    return s
+
+
+def records(df: pd.DataFrame) -> List[Dict]:
+    out = []
+    for r in df.to_dict("records"):
+        out.append({k: (None if isinstance(v, float) and not np.isfinite(v) else (round(v, 4) if isinstance(v, float) else v)) for k, v in r.items()})
+    return out

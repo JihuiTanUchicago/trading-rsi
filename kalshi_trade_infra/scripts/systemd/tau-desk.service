@@ -1,0 +1,12 @@
+[Unit]
+Description=Prop desk (app.desk_run): tape -> cells -> structural scan -> frozen leads with one-look forward -> book with kill rules and the Kalshi account. No orders. S3 research-watch/desk/. Runs on the WEB box.
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kalshi
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=6G
+TimeoutStartSec=2h
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.desk_run >> /opt/kalshi/logs/desk.log 2>&1'

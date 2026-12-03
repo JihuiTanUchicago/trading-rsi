@@ -1,0 +1,8 @@
+[Unit]
+Description=Prop desk daily at 04:10Z (after the 00:40Z tape) and soon after a deploy installs it
+[Timer]
+OnCalendar=*-*-* 04:10:00
+OnActiveSec=20min
+Persistent=true
+[Install]
+WantedBy=timers.target

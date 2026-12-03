@@ -1,0 +1,168 @@
+"""The prop desk's book: every strategy we run (live or paper), its pre-registered kill or judge rule,
+and the families already proven dead so nobody re-tests them. Pure functions over the S3 reports
+each strategy already writes; app.desk_run reads those reports and the Kalshi account and calls these.
+
+Stages: live (real money), stopped (was live, halted by a rule), paper (forward test on public data,
+one pre-registered look), lead (scan found it, frozen, forward accruing), dead.
+Actions: keep, stop (a kill rule fired), judge (the one look is due), escalate (passed: needs Todd's
+card before any real money), retire (paper test that can no longer produce an answer).
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+START_USD = 50.74          # Todd's Kalshi balance when live trading started (2026-11-13)
+MENTION_FILTER_FROM = "2026-11-18T22:25:00Z"   # drop filter (#866) went live; the live kill rule counts from here
+MENTION_KILL_AT_EVENTS = 30
+
+STRATEGIES: List[Dict] = [
+    dict(id="mention-yes-seller-live", stage="live", report="research-watch/mention-pilot/latest.json",
+         what="Sell YES (rest NO) at 15-65c on not-yet-said words once a mention event is live; 3 contracts/word, $25 loss stop, drop filter since 11-18.",
+         rule="Stop for good if c/contract on events opened since the 11-18 drop filter is below 0 at %d settled events (pre-registered 2026-11-18)." % MENTION_KILL_AT_EVENTS),
+    dict(id="btc-maker-r5.1-live", stage="stopped", report="research-watch/btc-maker-pilot/latest.json",
+         what="BTC KXBTC r5.1 quoting at size 3 on the crypto shard.",
+         rule="Stopped by its $10 loss stop 2026-11-25 (cancel-routing bug, fixed #881). Resume only on Todd's card, and only once the size-10 paper track has t > 2."),
+    dict(id="mention-yes-seller-q100-forward", stage="paper", report="research-watch/mention-maker/latest.json",
+         what="The frozen 11-11 rule at 100 contracts/word on every live mention event (public prints).",
+         rule="One look at 120 events: pass = c/contract > 0 with one-sided p < 0.05."),
+    dict(id="implication-lag-catcher", stage="paper", report="research-watch/implication/latest.json",
+         what="Buy logically implied siblings after a news market prints >= 90c (paper).",
+         rule="One look at 15 settled triggers, kill below +5c/contract. Desk rule: retire if 15 triggers produced no fillable paper trade."),
+    dict(id="btc-99c-favorite-bid", stage="paper", report="research-watch/favorite-bid/latest.json",
+         what="Bid 99c on the KXBTC15M favorite in the last 7 minutes.",
+         rule="One look at 2,600 fills: pass = loss rate below break-even with p < 0.05."),
+]
+
+# Families already tested to death (memory files named in brackets). The desk never re-runs these.
+DEAD: List[Dict] = [
+    dict(family="BTC taker (all 2 markets, ~450 LLM ideas)", why="no edge even gross; 0 gated after #420", ref="research-capability-audit"),
+    dict(family="BTC stat arb / momentum / rotation", why="all negative after costs, PM-quiet lead died on replay", ref="btc-statarb-momentum"),
+    dict(family="BTC continuous quoting at our latency", why="every policy loses at reachable speed (24ms vs front of queue)", ref="btc-maker-latency"),
+    dict(family="BTC 99c/97c favorite bid", why="forward -0.3c/contract at 2,537 fills", ref="btc-favorite-bid"),
+    dict(family="Long-dated BTC vs Deribit barrier fair", why="monthlies fair, yearlies too few dates", ref="long-dated-btc-mispricing"),
+    dict(family="Weather and sports maker (candle scan)", why="weather-low holdout -1.1c, pooled sports -1 to -4c", ref="strategy-generation-bottleneck"),
+    dict(family="Riskless sets / parlay arb", why="true exclusive sets consistent; parlays priced ~product of legs", ref="strategy-generation-bottleneck"),
+    dict(family="News surge chasing / fading", why="2,041 surges: -1.8c to -3c at every lag", ref="nvidia-ceo-surge-postmortem"),
+    dict(family="Mention pricing by track record or LLM", why="track record Brier worse than price; all 4 taker rules lose", ref="mention-markets"),
+    dict(family="LIP rewards on FX / commodities", why="adverse selection 5-10x the reward", ref="kalshi-liquidity-rewards"),
+    dict(family="Mention YES seller split by earnings vs speech", why="2026 history: earnings +7c vs speech +10c at Q=3, the forward split was noise", ref="desk 2026-12-03"),
+]
+
+
+def _f(x, default=None) -> Optional[float]:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def account_values(balance: Dict) -> Dict:
+    """Kalshi /portfolio/balance -> cash, positions and total in dollars, plus cash by shard."""
+    cash = _f(balance.get("balance_dollars"))
+    if cash is None and balance.get("balance") is not None:
+        cash = _f(balance["balance"], 0.0) / 100.0
+    pos = _f(balance.get("portfolio_value_dollars"))
+    if pos is None and balance.get("portfolio_value") is not None:
+        pos = _f(balance["portfolio_value"], 0.0) / 100.0
+    shards = {}
+    for x in balance.get("balance_breakdown") or []:
+        v = _f(x.get("balance_dollars"), _f(x.get("balance")))
+        if v is not None:
+            shards[str(x.get("exchange_index"))] = round(v, 2)
+    total = None if cash is None else round(cash + (pos or 0.0), 2)
+    return dict(cash=cash, positions=pos, total=total, shards=shards,
+                pnl_since_start=None if total is None else round(total - START_USD, 2), start=START_USD)
+
+
+def mention_live_tally(events: List[Dict]) -> Dict:
+    """events: one row per pilot event opened since the drop filter, with contracts, pnl and done
+    (every position closed). The kill rule reads settled events only."""
+    done = [e for e in events if e.get("done") and (e.get("contracts") or 0) > 0]
+    q = sum(e["contracts"] for e in done)
+    pnl = sum(e["pnl"] for e in done)
+    out = dict(events=len(done), contracts=round(q, 2), pnl=round(pnl, 2),
+               c=round(100 * pnl / q, 2) if q else None, kill_at=MENTION_KILL_AT_EVENTS,
+               open_events=sum(1 for e in events if not e.get("done")))
+    if len(done) < MENTION_KILL_AT_EVENTS:
+        out["action"] = "keep"
+    else:
+        out["action"] = "stop" if (out["c"] is not None and out["c"] < 0) else "keep"
+    return out
+
+
+def evaluate(sid: str, rep: Optional[Dict], extra: Optional[Dict] = None) -> Dict:
+    """One strategy row for the book: headline numbers and the action its rule calls for."""
+    rep = rep or {}
+    extra = extra or {}
+    if sid == "mention-yes-seller-live":
+        t = extra.get("tally") or {}
+        return dict(headline="%s settled events since the filter, %s contracts, %s c/contract ($%s); realized all-time $%s" % (
+            t.get("events"), t.get("contracts"), t.get("c"), t.get("pnl"), rep.get("realized_pnl")),
+            action=t.get("action", "keep"), halted=rep.get("halted"), open_events=t.get("open_events"))
+    if sid == "btc-maker-r5.1-live":
+        acc = rep.get("account") or {}
+        return dict(headline="stopped=%s, P&L since live $%s" % (rep.get("stopped"), acc.get("pnl_since_live")),
+                    action="keep" if rep.get("stopped") else "check")
+    if sid == "mention-yes-seller-q100-forward":
+        v = rep.get("verdict")
+        return dict(headline="%s of %s events, %s c/contract, t %s" % (rep.get("events"), rep.get("judge_at"), rep.get("c"), rep.get("t")),
+                    action={"pass": "escalate", "fail": "stop"}.get(v, "keep"), verdict=v)
+    if sid == "implication-lag-catcher":
+        s = rep.get("summary") or {}
+        trig, fills = s.get("triggers") or 0, s.get("triggers_with_fill") or 0
+        action = "keep"
+        if s.get("verdict") in ("pass",):
+            action = "escalate"
+        elif s.get("verdict") in ("kill", "fail"):
+            action = "stop"
+        elif trig >= 15 and fills == 0:
+            action = "retire"
+        return dict(headline="%s triggers, %s with a fillable paper trade, %s settled, net %s c/contract" % (
+            trig, fills, s.get("settled_triggers"), s.get("net_per_contract")), action=action, verdict=s.get("verdict"))
+    if sid == "btc-99c-favorite-bid":
+        f = rep.get("forward") or {}
+        v = str(rep.get("verdict") or "")
+        action = "escalate" if v.startswith("pass") else ("stop" if v.startswith("fail") else "keep")
+        return dict(headline="%s fills, %s c/contract, t %s (%s)" % (f.get("fills"), round(f.get("mean_c") or 0, 3), round(f.get("t") or 0, 2), v),
+                    action=action, verdict=v)
+    return dict(headline="", action="keep")
+
+
+def lead_row(lead: Dict, fwd: Dict) -> Dict:
+    """A frozen scan lead as a book row; a forward pass escalates to Todd, a fail kills it."""
+    action = {"pass": "escalate", "fail": "stop"}.get(fwd.get("verdict"), "keep")
+    return dict(id="lead-" + lead["id"], stage="lead", what="%s %s: rest against %s takers (%s)" % (
+        lead["level"], lead["group"], lead["cell"], lead["dims"]),
+        rule="Forward on events first seen after %s; one look at %s events, pass = c > 0 with p < 0.05." % (
+            lead.get("frozen_at"), fwd.get("judge_at")),
+        headline="discovery %+.2fc (t %.1f, %d ev), holdout %+.2fc (t %.1f); forward %s ev %s c" % (
+            lead.get("d_c") or 0, lead.get("d_t") or 0, lead.get("d_events") or 0, lead.get("h_c") or 0, lead.get("h_t") or 0,
+            fwd.get("events"), None if fwd.get("c") is None else round(fwd["c"], 2)),
+        action=action, forward=fwd)
+
+
+def markdown(book: Dict) -> str:
+    """The desk report Todd reads: account first (mark to market), then what to do, then the board."""
+    a = book.get("account") or {}
+    L = ["# Desk report %s" % book.get("generated_at", ""), ""]
+    if a.get("total") is not None:
+        L.append("**Kalshi account $%.2f** (cash $%.2f + positions $%.2f), **%+.2f vs the $%.2f start**. Cash by shard: %s." % (
+            a["total"], a.get("cash") or 0, a.get("positions") or 0, a.get("pnl_since_start") or 0, a.get("start", START_USD),
+            ", ".join("%s: $%.2f" % kv for kv in sorted((a.get("shards") or {}).items()))))
+    else:
+        L.append("**Kalshi account unreadable this run.**")
+    acts = [s for s in book.get("strategies", []) if s.get("action") not in ("keep", None)]
+    L += ["", "## Actions", ""]
+    L += ["- **%s** %s: %s" % (s["action"].upper(), s["id"], s.get("headline", "")) for s in acts] or ["- none: every rule says keep"]
+    L += ["", "## Book", "", "| strategy | stage | now | rule |", "|---|---|---|---|"]
+    for s in book.get("strategies", []):
+        L.append("| %s | %s | %s | %s |" % (s["id"], s["stage"], s.get("headline", ""), s.get("rule", "")))
+    sc = book.get("scan") or {}
+    L += ["", "## Scan", "", "%s tape days, %s cells tested, %s leads (holdout from %s)." % (
+        sc.get("days"), sc.get("tested"), sc.get("leads"), sc.get("holdout_from"))]
+    for r in (sc.get("top") or [])[:15]:
+        L.append("- %s %s %s [%s]: disc %+.2fc t %.1f (%d ev), hold %s t %s" % (
+            r["level"], r["group"], r["cell"], r["dims"], r.get("d_c") or 0, r.get("d_t") or 0, r.get("d_events") or 0,
+            None if r.get("h_c") is None else round(r["h_c"], 2), None if r.get("h_t") is None else round(r["h_t"], 1)))
+    L += ["", "## Dead (never re-test)", ""] + ["- %s: %s [%s]" % (d["family"], d["why"], d["ref"]) for d in DEAD]
+    return "\n".join(L) + "\n"

@@ -226,3 +226,26 @@ def filled_by_ticker(cur) -> Dict[str, float]:
 def settled_count(cur, user_id: int) -> int:
     cur.execute("SELECT COUNT(*) AS n FROM app_mention_pilot_positions WHERE user_id=%s AND status='closed'", (user_id,))
     return int((cur.fetchone() or {}).get("n") or 0)
+
+
+def events_since(cur, user_id: int, since: datetime) -> List[Dict]:
+    """Per pilot event opened at or after `since`: contracts filled, P&L realized so far (settled
+    positions + exit fills) and whether every position of it is closed. The desk's kill rule reads it."""
+    cur.execute("""SELECT id, event_ticker, ticker, status, pnl FROM app_mention_pilot_positions
+                   WHERE user_id=%s AND opened_at >= %s""", (user_id, since))
+    pos = cur.fetchall()
+    if not pos:
+        return []
+    cur.execute("""SELECT x.position_id, SUM(x.pnl) AS p FROM app_mention_pilot_exit_fills x
+                   JOIN app_mention_pilot_positions p ON p.id = x.position_id WHERE p.user_id=%s
+                   GROUP BY x.position_id""", (user_id,))
+    exit_pnl = {int(r["position_id"]): float(r["p"] or 0) for r in cur.fetchall()}
+    cur.execute("SELECT ticker, SUM(qty) AS q FROM app_mention_pilot_fills GROUP BY ticker")
+    filled = {r["ticker"]: float(r["q"] or 0) for r in cur.fetchall()}
+    ev: Dict[str, Dict] = {}
+    for p in pos:
+        e = ev.setdefault(p["event_ticker"], dict(event=p["event_ticker"], contracts=0.0, pnl=0.0, done=True))
+        e["contracts"] += filled.get(p["ticker"], 0.0)
+        e["pnl"] += float(p["pnl"] or 0) + exit_pnl.get(int(p["id"]), 0.0)
+        e["done"] = e["done"] and p["status"] == "closed"
+    return list(ev.values())

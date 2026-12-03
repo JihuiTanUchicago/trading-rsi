@@ -1,0 +1,272 @@
+"""Full Kalshi trade tape to S3 for the prop desk scan (app.desk_run). Public endpoints only, no keys.
+
+Every day it pulls yesterday's global trade prints (/markets/trades, min_ts/max_ts, one file per UTC
+hour), then the metadata and result of every market that printed, and refreshes the results of
+earlier tape days whose markets had not settled yet. Runs on the COLLECTOR box: its own IP, so the
+~15k requests a day never compete with the live mention pilot's rate limit on the web box.
+
+    s3://<datalake>/research-watch/desk/tape/date=YYYY-MM-DD/HH.json.gz     {"rows": [[ticker, ms, yes_price, count, taker_yes]], "skipped": {...}, "pages": n}
+    s3://<datalake>/research-watch/desk/markets/date=YYYY-MM-DD.json.gz     {ticker: {event_ticker, result, close_time, expected_expiration_time, ...}}
+    s3://<datalake>/research-watch/desk/series.json.gz                      /series (category per series)
+
+    python -m data_pipeline.kalshi_tape                         # yesterday + result refresh
+    python -m data_pipeline.kalshi_tape --days 2026-10-01:2026-11-30 --rate 12 --newest-first   # backfill (skips done hours)
+
+Skipped (counted, not stored): the high-frequency crypto ladders (our tick recorders cover BTC) and
+KXMVE parlays (millions of prints, priced at about the product of their legs, 2026-11-11 tape study).
+Days before Kalshi's historical cutoff come from /historical/trades and /historical/markets.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import random
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, Iterable, List, Optional
+
+import requests
+
+BASE = os.getenv("KALSHI_BASE_URL", "https://api.elections.kalshi.com/trade-api/v2")
+BUCKET = os.getenv("DATALAKE_BUCKET", "kalshi-trade-datalake-568386354218-us-east-1")
+PREFIX = "research-watch/desk"
+SKIP = ("KXMVE", "KXBTC15M-", "KXBTCD-", "KXBTC-", "KXETH15M-", "KXETHD-", "KXETH-", "KXSOL15M-", "KXXRP15M-",
+        "KXDOGE15M-", "KXBNB15M-", "KXHYPE15M-", "KXNEAR15M-", "KXSOLD-", "KXXRPD-")
+KEEP = ("ticker", "event_ticker", "result", "status", "close_time", "open_time", "expected_expiration_time",
+        "settlement_value_dollars", "settlement_value", "yes_sub_title", "title", "market_type", "strike_type",
+        "floor_strike", "cap_strike", "can_close_early")
+REFRESH_AGES = (1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60)  # tape days (days ago) whose unsettled results are re-read
+SETTLED = ("settled", "finalized", "determined")
+
+
+class Client:
+    """Rate-limited public GETs with 429/5xx backoff, shared by worker threads."""
+
+    def __init__(self, rate: float):
+        self.gap = 1.0 / max(rate, 0.1)
+        self.lock = threading.Lock()
+        self.next = 0.0
+        self.s = requests.Session()
+        self.calls = 0
+
+    def get(self, path: str, params: Optional[Dict] = None) -> Dict:
+        for attempt in range(10):
+            with self.lock:
+                now = time.time()
+                wait = self.next - now
+                self.next = max(now, self.next) + self.gap
+                self.calls += 1
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                r = self.s.get(BASE + path, params=params, timeout=30)
+            except requests.RequestException:
+                time.sleep(2 + 2 * attempt)
+                continue
+            if r.status_code == 429:
+                time.sleep(1.5 * (attempt + 1) + random.random())
+                continue
+            if r.status_code >= 500:
+                time.sleep(2 + attempt)
+                continue
+            if r.status_code >= 400:
+                return {"_err": r.status_code, "_body": r.text[:300]}
+            return r.json()
+        return {"_err": "retries"}
+
+
+def compact(t: Dict) -> Optional[List]:
+    """One trade -> [ticker, ms, yes_price, count, taker_yes] (None when a field is missing)."""
+    p = t.get("yes_price_dollars")
+    if p is None and t.get("yes_price") is not None:
+        p = float(t["yes_price"]) / 100.0
+    c = t.get("count_fp")
+    if c is None:
+        c = t.get("count")
+    ts = t.get("created_time")
+    if p is None or c is None or not ts or not t.get("ticker"):
+        return None
+    try:
+        ms = int(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+    return [t["ticker"], ms, round(float(p), 4), float(c), 1 if t.get("taker_side") == "yes" else 0]
+
+
+def log(*a) -> None:
+    print(time.strftime("%H:%M:%S"), "[tape]", *a, flush=True)
+
+
+def _s3():
+    import boto3
+    return boto3.client("s3", region_name="us-east-1")
+
+
+def _exists(s3, key: str) -> bool:
+    try:
+        s3.head_object(Bucket=BUCKET, Key=key)
+        return True
+    except Exception:  # noqa: BLE001 - missing (or unreadable) = pull it
+        return False
+
+
+def _put(s3, key: str, obj) -> None:
+    s3.put_object(Bucket=BUCKET, Key=key, Body=gzip.compress(json.dumps(obj, separators=(",", ":")).encode()))
+
+
+def _read(s3, key: str):
+    return json.loads(gzip.decompress(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()))
+
+
+def slice_key(day: str, hour: int) -> str:
+    return "%s/tape/date=%s/%02d.json.gz" % (PREFIX, day, hour)
+
+
+def pull_hour(cl: Client, s3, day: str, hour: int, cutoff_ts: Optional[float]) -> int:
+    key = slice_key(day, hour)
+    if _exists(s3, key):
+        return -1
+    t0 = int(datetime.fromisoformat(day + "T00:00:00+00:00").timestamp()) + hour * 3600
+    path = "/historical/trades" if (cutoff_ts and t0 + 3600 <= cutoff_ts) else "/markets/trades"
+    rows: List[List] = []
+    skipped: Counter = Counter()
+    cursor, pages = None, 0
+    while True:
+        params = {"limit": 1000, "min_ts": t0, "max_ts": t0 + 3599}
+        if cursor:
+            params["cursor"] = cursor
+        d = cl.get(path, params)
+        pages += 1
+        if "_err" in d:
+            log("ERR", day, hour, path, d)
+            return 0   # no file: the next run retries this hour
+        for t in d.get("trades") or []:
+            tk = t.get("ticker") or ""
+            if tk.startswith(SKIP):
+                skipped[tk.split("-")[0]] += float(t.get("count_fp") or t.get("count") or 0)
+                continue
+            r = compact(t)
+            if r:
+                rows.append(r)
+        cursor = d.get("cursor")
+        if not cursor or not d.get("trades"):
+            break
+    _put(s3, key, {"rows": rows, "skipped": skipped, "pages": pages, "path": path})
+    return len(rows)
+
+
+def markets_for(cl: Client, tickers: Iterable[str], threads: int = 4) -> Dict[str, Dict]:
+    """Metadata + result per ticker: /markets?tickers= in chunks, /historical/markets for the rest."""
+    tl = sorted(set(tickers))
+    out: Dict[str, Dict] = {}
+
+    def chunk(c: List[str], path: str) -> List[Dict]:
+        d = cl.get(path, {"tickers": ",".join(c), "limit": 1000})
+        if "_err" in d:
+            return []
+        return [{k: m.get(k) for k in KEEP} for m in d.get("markets") or []]
+
+    for path in ("/markets", "/historical/markets"):
+        todo = [t for t in tl if t not in out]
+        if not todo:
+            break
+        chunks = [todo[i:i + 40] for i in range(0, len(todo), 40)]
+        with ThreadPoolExecutor(threads) as ex:
+            for res in ex.map(lambda c: chunk(c, path), chunks):
+                for m in res:
+                    out[m["ticker"]] = m
+    return out
+
+
+def settled(m: Dict) -> bool:
+    return (m.get("result") or "") in ("yes", "no", "scalar") or (m.get("status") or "") in SETTLED and bool(m.get("result"))
+
+
+def day_tickers(s3, day: str) -> List[str]:
+    tick = set()
+    for h in range(24):
+        try:
+            tick.update(r[0] for r in _read(s3, slice_key(day, h))["rows"])
+        except Exception:  # noqa: BLE001 - a missing hour is retried by the next run
+            pass
+    return sorted(tick)
+
+
+def refresh_markets(cl: Client, s3, day: str) -> Dict:
+    """Create or update the day's markets file; only unsettled tickers are re-read."""
+    key = "%s/markets/date=%s.json.gz" % (PREFIX, day)
+    have: Dict[str, Dict] = {}
+    if _exists(s3, key):
+        have = _read(s3, key)
+    want = day_tickers(s3, day)
+    todo = [t for t in want if t not in have or not settled(have[t])]
+    if not todo:
+        return dict(day=day, tickers=len(want), refreshed=0, unsettled=0)
+    got = markets_for(cl, todo)
+    have.update(got)
+    _put(s3, key, have)
+    uns = sum(1 for t in want if t not in have or not settled(have[t]))
+    return dict(day=day, tickers=len(want), refreshed=len(todo), unsettled=uns)
+
+
+def cutoff(cl: Client) -> Optional[float]:
+    d = cl.get("/historical/cutoff")
+    for k in ("trades_created_ts", "market_settled_ts"):
+        v = d.get(k) if isinstance(d, dict) else None
+        if v:
+            try:
+                return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+    return None
+
+
+def day_range(spec: str) -> List[str]:
+    a, _, b = spec.partition(":")
+    d0 = date.fromisoformat(a)
+    d1 = date.fromisoformat(b or a)
+    return [(d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", help="YYYY-MM-DD[:YYYY-MM-DD]; default yesterday (UTC)")
+    ap.add_argument("--rate", type=float, default=float(os.getenv("TAU_TAPE_RATE", "8")))
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--no-refresh", action="store_true")
+    ap.add_argument("--newest-first", action="store_true", help="backfill the most recent days first")
+    a = ap.parse_args()
+    today = datetime.now(timezone.utc).date()
+    days = day_range(a.days) if a.days else [(today - timedelta(days=1)).isoformat()]
+    if a.newest_first:
+        days = days[::-1]
+    cl = Client(a.rate)
+    s3 = _s3()
+    cut = cutoff(cl)
+    log("start days", days[0], "..", days[-1], "rate", a.rate, "historical cutoff", cut)
+    t0 = time.time()
+    for day in days:
+        jobs = list(range(24))
+        with ThreadPoolExecutor(a.threads) as ex:
+            n = list(ex.map(lambda h: pull_hour(cl, s3, day, h, cut), jobs))
+        log("day", day, "rows", sum(x for x in n if x > 0), "hours pulled", sum(1 for x in n if x >= 0), "calls", cl.calls)
+        log("markets", refresh_markets(cl, s3, day))
+    if not a.no_refresh:
+        for age in REFRESH_AGES:
+            d = (today - timedelta(days=age)).isoformat()
+            if d in days or not _exists(s3, slice_key(d, 0)):
+                continue
+            log("refresh", refresh_markets(cl, s3, d))
+    ser = cl.get("/series", {})
+    if "_err" not in ser:
+        _put(s3, PREFIX + "/series.json.gz", {s["ticker"]: s.get("category") for s in ser.get("series") or [] if s.get("ticker")})
+    log("done in %.0fs, %d calls" % (time.time() - t0, cl.calls))
+
+
+if __name__ == "__main__":
+    main()
