@@ -145,9 +145,10 @@ def test_tape_compact_and_days():
     assert kt.settled({"result": "no"}) and not kt.settled({"result": "", "status": "active"})
 
 
-class _FakeS3:
+class _FakeS3(kt.S3Store):
     def __init__(self):
         self.objs = {}
+        self.s3 = self
 
     def head_object(self, Bucket, Key):
         if Key not in self.objs:
@@ -175,11 +176,12 @@ def test_pull_hour_skips_parlays_uses_historical_before_cutoff_and_is_idempotent
     import gzip, json
     s3, cl = _FakeS3(), _FakeClient()
     day_ts = 1793491200  # 2026-11-01T00:00Z
-    assert kt.pull_hour(cl, s3, "2026-11-01", 0, cutoff_ts=day_ts + 7200) == 1
+    n, tick = kt.pull_hour(cl, s3, "2026-11-01", 0, cutoff_ts=day_ts + 7200)
+    assert n == 1 and tick == {"KXHIGHNY-1-B"}
     assert cl.paths[0] == "/historical/trades"
     body = json.loads(gzip.decompress(s3.objs[kt.slice_key("2026-11-01", 0)]))
     assert [r[0] for r in body["rows"]] == ["KXHIGHNY-1-B"] and body["skipped"] == {"KXMVEFOO": 3.0}
-    assert kt.pull_hour(cl, s3, "2026-11-01", 0, cutoff_ts=None) == -1   # already there
+    assert kt.pull_hour(cl, s3, "2026-11-01", 0, cutoff_ts=None) == (-1, None)   # already there
     kt.pull_hour(cl, s3, "2026-11-01", 5, cutoff_ts=day_ts + 7200)
     assert cl.paths[-1] == "/markets/trades"
 
@@ -211,3 +213,19 @@ def test_mention_events_since_adds_exit_fills_and_marks_open_events():
     ev = {e["event"]: e for e in mrepo.events_since(cur, 1, datetime(2026, 11, 18))}
     assert ev["E1"] == dict(event="E1", contracts=5.5, pnl=pytest.approx(0.35), done=True)
     assert ev["E2"]["done"] is False and ev["E2"]["contracts"] == 3
+
+
+def test_a_429_pauses_every_thread_and_is_counted(monkeypatch):
+    class R:
+        def __init__(self, code):
+            self.status_code, self.text = code, ""
+
+        def json(self):
+            return {"ok": 1}
+    codes = [429, 200]
+    cl = kt.Client(rate=1000)
+    monkeypatch.setattr(cl.s, "get", lambda *a, **k: R(codes.pop(0)))
+    slept = []
+    monkeypatch.setattr(kt.time, "sleep", lambda s: slept.append(s))
+    assert cl.get("/x") == {"ok": 1}
+    assert cl.throttled == 1 and max(slept) >= kt.PAUSE_429_S - 0.01   # the next call waited out the pause
