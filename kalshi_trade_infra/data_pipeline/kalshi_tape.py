@@ -131,30 +131,6 @@ class S3Store:
         return json.loads(gzip.decompress(self.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()))
 
 
-class PostStore:
-    """Write-only store for a credential-less helper instance: an S3 presigned POST scoped to the
-    desk prefix (backfills from a fresh IP). Nothing is readable, so every hour is pulled."""
-    readable = False
-
-    def __init__(self, post: Dict):
-        self.url, self.fields = post["url"], post["fields"]
-
-    def exists(self, key: str) -> bool:
-        return False
-
-    def put(self, key: str, obj) -> None:
-        body = gzip.compress(json.dumps(obj, separators=(",", ":")).encode())
-        for attempt in range(5):
-            r = requests.post(self.url, data=dict(self.fields, key=key), files={"file": (key, body)}, timeout=120)
-            if r.status_code < 300:
-                return
-            time.sleep(2 + 2 * attempt)
-        raise RuntimeError("presigned post %s: %s %s" % (key, r.status_code, r.text[:200]))
-
-    def read(self, key: str):
-        raise KeyError(key)
-
-
 def slice_key(day: str, hour: int) -> str:
     return "%s/tape/date=%s/%02d.json.gz" % (PREFIX, day, hour)
 
@@ -231,13 +207,12 @@ def day_tickers(s3, day: str) -> List[str]:
 
 
 def refresh_markets(cl: Client, s3, day: str, tickers: Optional[Iterable[str]] = None) -> Dict:
-    """Create or update the day's markets file; only unsettled tickers are re-read. A write-only
-    store passes the day's tickers in (it cannot read the hour files back)."""
+    """Create or update the day's markets file; only unsettled tickers are re-read."""
     key = "%s/markets/date=%s.json.gz" % (PREFIX, day)
     have: Dict[str, Dict] = {}
     if s3.readable and s3.exists(key):
         have = s3.read(key)
-    want = sorted(tickers) if tickers is not None and not s3.readable else day_tickers(s3, day)
+    want = day_tickers(s3, day) if s3.readable else sorted(tickers or [])
     todo = [t for t in want if t not in have or not settled(have[t])]
     if not todo:
         return dict(day=day, tickers=len(want), refreshed=0, unsettled=0)
@@ -274,14 +249,13 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=int(os.getenv("TAU_TAPE_THREADS", "2")))
     ap.add_argument("--no-refresh", action="store_true")
     ap.add_argument("--newest-first", action="store_true", help="backfill the most recent days first")
-    ap.add_argument("--post-json", help="write through this presigned POST (JSON {url, fields}) instead of S3 creds")
     a = ap.parse_args()
     today = datetime.now(timezone.utc).date()
     days = day_range(a.days) if a.days else [(today - timedelta(days=1)).isoformat()]
     if a.newest_first:
         days = days[::-1]
     cl = Client(a.rate)
-    s3 = PostStore(json.load(open(a.post_json))) if a.post_json else S3Store()
+    s3 = S3Store()
     cut = cutoff(cl)
     log("start days", days[0], "..", days[-1], "rate", a.rate, "historical cutoff", cut)
     t0 = time.time()

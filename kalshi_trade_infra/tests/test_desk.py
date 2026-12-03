@@ -229,19 +229,3 @@ def test_a_429_pauses_every_thread_and_is_counted(monkeypatch):
     monkeypatch.setattr(kt.time, "sleep", lambda s: slept.append(s))
     assert cl.get("/x") == {"ok": 1}
     assert cl.throttled == 1 and max(slept) >= kt.PAUSE_429_S - 0.01   # the next call waited out the pause
-
-
-def test_post_store_writes_under_the_presigned_prefix(monkeypatch):
-    import gzip, json
-    sent = []
-
-    class R:
-        status_code = 204
-        text = ""
-    monkeypatch.setattr(kt.requests, "post", lambda url, data, files, timeout: (sent.append((url, data, files)), R())[1])
-    st = kt.PostStore({"url": "https://b.s3", "fields": {"policy": "p"}})
-    assert st.exists("anything") is False and st.readable is False
-    st.put("research-watch/desk/x.json.gz", {"a": 1})
-    url, data, files = sent[0]
-    assert data == {"policy": "p", "key": "research-watch/desk/x.json.gz"}
-    assert json.loads(gzip.decompress(files["file"][1])) == {"a": 1}
