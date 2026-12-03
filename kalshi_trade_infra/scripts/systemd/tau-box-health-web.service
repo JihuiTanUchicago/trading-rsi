@@ -1,0 +1,11 @@
+[Unit]
+Description=Box health on the WEB box (data_pipeline.box_health): failed units, OOM kills, memory near cap, disk, stale S3 readouts; one alert per new problem and per recovery; restarts failed daemons (never the live engine or pilots) once per 30 min.
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kalshi
+Nice=10
+MemoryMax=256M
+TimeoutStartSec=120
+Environment=TAU_BOX=web
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; [ -f /opt/kalshi/.env ] && . /opt/kalshi/.env; [ -f /opt/kalshi/.env.app ] && . /opt/kalshi/.env.app; [ -f /opt/kalshi/.env.alerts ] && . /opt/kalshi/.env.alerts; set +a; unset AWS_PROFILE; export TAU_BOX=web; exec /opt/kalshi/.venv313/bin/python -u -m data_pipeline.box_health >> /opt/kalshi/logs/box_health.log 2>&1'

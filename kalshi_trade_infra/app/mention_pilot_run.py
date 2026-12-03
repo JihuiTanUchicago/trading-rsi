@@ -110,8 +110,13 @@ TRIGGER_MEMORY_S = 4 * 86400.0   # on_event_day spans the day before to the day 
 
 class Pilot:
     def __init__(self, cur, api: Api, user_id: int, series: Set[str], now: Callable[[], float] = time.time,
-                 log: Callable[[str], None] = lambda m: print("[mention-pilot] " + m, flush=True)):
+                 log: Callable[[str], None] = lambda m: print("[mention-pilot] " + m, flush=True),
+                 kill: Callable[[], bool] = lambda: False):
         self.cur, self.api, self.user_id, self.series, self.now, self.log = cur, api, user_id, series, now, log
+        # The shared execution kill switch (app.execution.kill_switch, DB row exec_kill_switch). While it is
+        # on the pilot pulls its asks and posts none; fills, settlement and exits keep running.
+        self.kill = kill
+        self.killed = False
         t = now()
         # Every trigger an event could still have: one per event, ever. Loading only the last HOLD_S let a
         # run that started after the window forget the trigger and fire a second one on a later 70c->90c
@@ -451,6 +456,16 @@ class Pilot:
                 self.stopped = True
                 return
             self.report()
+        if self.kill():
+            if not self.killed:
+                self.log("KILL SWITCH on: cancelling %d asks, no new ones until it is off" % len(self.resting))
+            self.killed = True
+            for oid in list(self.resting):
+                self.cancel(oid, "kill switch")
+            return
+        if self.killed:
+            self.log("kill switch off: quoting again")
+            self.killed = False
         live = self.triggers.live(now)
         for oid, o in list(self.resting.items()):
             if o["event_ticker"] not in live:
@@ -463,7 +478,7 @@ class Pilot:
                          repo.settled_count(self.cur, self.user_id))
         rep.update(open_risk=None if self.open_risk is None else round(self.open_risk, 2), risk_at_mark=self.risk_at_mark,
                    generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), shard_cash=self.shard_cash,
-                   resting=len(self.resting), live_events=sorted(self.triggers.live(self.now())))
+                   resting=len(self.resting), kill_switch=self.killed, live_events=sorted(self.triggers.live(self.now())))
         try:
             import boto3
             boto3.client("s3").put_object(Bucket=BUCKET, Key=REPORT_KEY, Body=json.dumps(rep, default=str).encode(),
@@ -501,7 +516,8 @@ def main() -> None:
         time.sleep(300)
         return
     api = Api(kalshi_account.credentials_from_row(user_id, key))
-    pilot = Pilot(cur, api, user_id, {s["ticker"] for s in mention_series()})
+    from app.execution.kill_switch import DbKillSwitch
+    pilot = Pilot(cur, api, user_id, {s["ticker"] for s in mention_series()}, kill=DbKillSwitch().is_on)
     stop = {"now": False}
 
     def _term(_sig, _frm):

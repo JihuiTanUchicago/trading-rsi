@@ -1,0 +1,9 @@
+[Unit]
+Description=Run box health on the COLLECTOR box every 5 min
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=20
+Unit=tau-box-health-collector.service
+[Install]
+WantedBy=timers.target

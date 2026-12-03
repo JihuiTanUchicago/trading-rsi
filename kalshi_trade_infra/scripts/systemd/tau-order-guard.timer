@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep the order guard running: start it again 20s after each run ends (app.order_guard_run exits by itself after 55 min).
+[Timer]
+OnBootSec=2min
+OnActiveSec=1min
+OnUnitInactiveSec=20s
+Unit=tau-order-guard.service
+[Install]
+WantedBy=timers.target
