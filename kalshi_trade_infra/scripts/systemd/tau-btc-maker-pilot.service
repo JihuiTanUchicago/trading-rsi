@@ -15,9 +15,12 @@ TimeoutStopSec=90
 # 60 NO / 39 YES against max_inventory 3. Back to dry run (#880), then live again on Todd's approved size
 # with cancels routed by market_ticker, a probe Kalshi must read back as canceled, and a stop for good if
 # any contract passes 2x the size cap.
+# 2026-11-25 02:57Z the $10 loss stop fired (settled -$11.13). Todd 2026-12-03 14:37Z: move the $8.87 left on
+# the crypto shard to the mention pilot. So the maker is DRY RUN again: a live run would otherwise try to
+# re-fund the crypto shard from the mention pilot's cash. Live again only on Todd's new decision.
 # Off switch: TAU_BTC_MAKER_PILOT_ENABLED=0 in /opt/kalshi/.env.app (sourced after these, so it wins).
 Environment=TAU_BTC_MAKER_PILOT_ENABLED=1
-Environment=TAU_BTC_MAKER_PILOT_DRY_RUN=0
+Environment=TAU_BTC_MAKER_PILOT_DRY_RUN=1
 Environment=TAU_BTC_MAKER_PILOT_MAX_INVENTORY=3
 Environment=TAU_BTC_MAKER_PILOT_QUOTE_SIZE=3
 Environment=TAU_BTC_MAKER_PILOT_LOSS_STOP=10
