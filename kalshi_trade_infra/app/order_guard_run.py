@@ -68,6 +68,24 @@ def resting_orders(api) -> List[Dict]:
     raise RuntimeError("resting orders did not finish paging after %d pages" % MAX_PAGES)
 
 
+LIMIT_PATHS = {"limits": "/trade-api/v2/account/limits",
+               "endpoint_costs": "/trade-api/v2/account/endpoint_costs",
+               "volume_progress": "/trade-api/v2/account/api_usage_level/volume_progress"}
+
+
+def api_limits(api) -> Dict:
+    """The account's Kalshi API usage tier, token buckets and endpoint costs (read once per run). The
+    pilot, the guard and the engine all share these buckets on one key, so the readout says how much
+    headroom is left before 429s."""
+    out: Dict = {}
+    for name, path in LIMIT_PATHS.items():
+        try:
+            out[name] = api.private(path)
+        except Exception as e:  # noqa: BLE001 - a readout only
+            out[name] = {"error": str(e)[:200]}
+    return out
+
+
 class Guard:
     def __init__(self, api, cur_fn: Callable[[], object], kill_read: Callable[[], bool],
                  kill_set: Callable[[str], None], alert: Callable[[str, str], None],
@@ -83,6 +101,7 @@ class Guard:
         self.passes = 0
         self.cancels = 0
         self.last: Dict = {}
+        self.limits: Optional[Dict] = None
 
     def _note_ghost(self, v: og.Verdict, action: str) -> None:
         if v.order_id in self.logged:
@@ -131,7 +150,8 @@ class Guard:
                    auto_kill=self.auto_kill, kill_switch=kill_on, maker_live=known.maker_live,
                    ghosts_now=[v.as_dict() for v in ghosts], stuck=stuck,
                    foreign_now=[v.as_dict() for v in verdicts if v.kind == og.FOREIGN],
-                   passes=self.passes, cancels_this_run=self.cancels, ghost_log=self.ghost_log)
+                   passes=self.passes, cancels_this_run=self.cancels, ghost_log=self.ghost_log,
+                   api_limits=self.limits)
         self.last = rep
         if self.put is not None:
             try:
@@ -212,6 +232,8 @@ def main() -> None:
         stop["now"] = True
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
+    guard.limits = api_limits(api)
+    guard.log("api limits: %s" % json.dumps(guard.limits, default=str)[:600])
     guard.log("start: user %d, enforce=%s auto_kill=%s poll %.0fs" % (user_id, enforce, auto_kill, poll_s))
     deadline = time.time() + run_s
     errors = 0
