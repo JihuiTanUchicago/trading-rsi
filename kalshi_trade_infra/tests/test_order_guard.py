@@ -108,3 +108,13 @@ def test_a_cancel_that_never_lands_turns_the_kill_switch_on_once():
     assert rep["stuck"] == ["m2"] and len(sets) == 1 and len(alerts) == 1 and "URGENT" in alerts[0][0]
     g.step()
     assert len(sets) == 1 and len(alerts) == 1   # said once
+
+
+def test_api_limits_readout_keeps_errors_per_endpoint():
+    class A:
+        def private(self, path, params=None):
+            if path.endswith("/limits"):
+                return {"usage_tier": "basic", "grants": []}
+            raise RuntimeError("GET failed 404")
+    got = run.api_limits(A())
+    assert got["limits"]["usage_tier"] == "basic" and "404" in got["volume_progress"]["error"]
