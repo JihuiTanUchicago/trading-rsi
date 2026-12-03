@@ -1,0 +1,13 @@
+[Unit]
+Description=Prop desk tape (data_pipeline.kalshi_tape): yesterday's full Kalshi trade prints + market results to S3 research-watch/desk/. Public endpoints only, no keys. Runs on the COLLECTOR box so its ~15k requests never share the live mention pilot's IP.
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kalshi
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=1G
+TimeoutStartSec=6h
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; [ -f /opt/kalshi/.env ] && . /opt/kalshi/.env; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m data_pipeline.kalshi_tape >> /opt/kalshi/logs/desk_tape.log 2>&1'

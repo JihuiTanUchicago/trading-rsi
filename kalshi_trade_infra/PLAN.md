@@ -1,5 +1,28 @@
 # PLAN
 
+## Prop desk: full-tape structural scan, frozen leads, book with kill rules (2026-12-03)
+Todd 2026-12-03 02:07Z: "You shouldn't rely on me much to evolve your quant strategies... imagine yourself
+as a prop trading firm." The desk replaces idea-by-idea hunts with one standing loop. Research only: no
+orders; any live strategy still needs Todd's card.
+- `data_pipeline/kalshi_tape.py` (COLLECTOR box, `tau-desk-tape` daily 00:40Z): yesterday's global trade
+  prints (/markets/trades, hourly files; /historical/* before the cutoff) and every printed market's
+  result, re-reading unsettled results at 1-60 days. Skips KXMVE parlays and crypto HFT ladders. Its own
+  IP, so ~15k requests/day never touch the live mention pilot's rate limit. S3 research-watch/desk/.
+- `app/services/desk_scan.py`: maker P&L on every settled print (taker price - payout), net of our
+  small-size maker fee and a 1c queue-improvement haircut, per (event, cell): taker side x price band x
+  ex-ante time to end (expected_expiration_time, never the actual close of an early-closing market:
+  #839) x live (event trigger) x move (chase/fade a 10c/5min move) x size. Event-clustered t,
+  discovery vs 14-day holdout, BH at 10% over every tested cell. Leads are frozen once and judged ONCE
+  on events first seen after the freeze (60 events, p < 0.05).
+- `app/services/desk_book.py` + `app/desk_run.py` (WEB box, `tau-desk` daily 04:10Z): the book of
+  live/paper strategies with their pre-registered rules evaluated mechanically (mention live kill at 30
+  events since the 11-18 filter, implication retire at 15 unfillable triggers, ...), the dead-family
+  list, and Kalshi's account value first. S3 research-watch/desk/{latest.json,report.md,leads.json}.
+- Seed 2026-12-03: the 11-11 7-day tape. Board top: in-play 5-10c longshots in tennis / weather /
+  elections, +5c net with holdout t > 4 in every series; leading hypothesis is decided-but-unsettled
+  winners dumped at 90-95c (who the taker is), so it needs the 60-day backfill and its forward before
+  anyone calls it an edge.
+
 ## Paper implication-lag catcher on news markets (2026-11-25)
 Todd's pick at 2026-11-24 23:43Z ("Yes, plus fund BTC maker") after the Nvidia next-CEO post-mortem: the
 surge itself was a seconds-scale news race, and Kalshi-wide surge-chasing loses 2-3c (2,041 surges), but

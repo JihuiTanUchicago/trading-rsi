@@ -9,4 +9,5 @@ pymysql==1.1.1
 pytest==8.3.4
 boto3==1.35.49
 pyarrow>=18,<21
+pandas>=2.2,<3        # app.desk_run / desk_scan (the web box venv has 2.3.3)
 brotli==1.2.0
