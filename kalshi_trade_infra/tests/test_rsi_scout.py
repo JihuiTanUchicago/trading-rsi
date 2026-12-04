@@ -54,6 +54,7 @@ def test_run_saves_every_market_and_survives_a_bad_one(monkeypatch):
     monkeypatch.setattr(rsi_scout, "scan_market", lambda cur, m: (_ for _ in ()).throw(ValueError("no settled contracts"))
                         if m == "bad" else {"cal_leads": 1, "best_z": 3.0, "best_what": "x"})
     monkeypatch.setattr(rsi_scout, "save", lambda cur, m, row: saved.append((m, row)))
+    monkeypatch.setattr(rsi_scout, "mark_started", lambda cur, m: None)
     conn = SimpleNamespace(cursor=lambda: None, commit=lambda: None)
     assert rsi_scout.run(conn, ["bad", "high_ny"], max_markets=5) == 2
     assert saved[0] == ("bad", {"error": "ValueError: no settled contracts"}) and saved[1][1]["best_z"] == 3.0
@@ -87,6 +88,12 @@ def test_save_then_rank_against_a_real_database():
         top = rsi_scout.ranking(cur, 5)
         assert top[0]["market"] == "high_ny" and top[0]["family"] == "weather-high"
         assert "btc15m" not in [r["market"] for r in top]
+        rsi_scout.mark_started(cur, "high_ny")       # in flight: out of the ranking, leads kept
+        conn.commit()
+        assert "high_ny" not in [r["market"] for r in rsi_scout.ranking(cur, 5)]
+        cur.execute("SELECT best_z, error FROM app_rsi_scout WHERE market='high_ny'")
+        row = cur.fetchall()[0]
+        assert row["best_z"] == 2.9 and row["error"] == rsi_scout.UNFINISHED
     finally:
         conn.close()
 
@@ -103,3 +110,31 @@ def test_the_research_window_is_computed_without_freezing_a_partition(monkeypatc
     assert t0 <= w["research_from_ts"] < w["research_to_ts"] <= w["validation_from_ts"]
     monkeypatch.setattr(rr, "get_active_partition", lambda cur, m: {"id": 7, "research_from_ts": 1})
     assert rsi_scout.research_window(None, "high_ny")["id"] == 7
+
+
+def test_a_scan_killed_mid_market_has_already_stamped_it_so_the_next_run_moves_on(monkeypatch):
+    """An OOM kill skips save(); the stamp committed before the scan is what moves the queue."""
+    events = []
+    monkeypatch.setattr(rsi_scout, "mark_started", lambda cur, m: events.append(("stamp", m)))
+    monkeypatch.setattr(rsi_scout, "save", lambda cur, m, row: events.append(("save", m)))
+
+    def scan(cur, m):
+        events.append(("scan", m))
+        if m == "huge":
+            raise SystemExit("killed")   # stands in for the kernel's SIGKILL: nothing after it runs
+        return {}
+    monkeypatch.setattr(rsi_scout, "scan_market", scan)
+    conn = SimpleNamespace(cursor=lambda: None, commit=lambda: events.append(("commit",)))
+    try:
+        rsi_scout.run(conn, ["huge", "high_ny"], max_markets=5)
+    except SystemExit:
+        pass
+    assert events == [("stamp", "huge"), ("commit",), ("scan", "huge")]
+
+
+def test_the_start_stamp_keeps_earlier_leads_and_marks_the_row_unfinished():
+    cur = _Cur()
+    rsi_scout.mark_started(cur, "high_ny")
+    sql, args = cur.sql[-1]
+    assert "ON DUPLICATE KEY UPDATE scanned_at=VALUES(scanned_at), error=VALUES(error)" in sql
+    assert "best_z" not in sql and args[0] == "high_ny" and args[3] == rsi_scout.UNFINISHED

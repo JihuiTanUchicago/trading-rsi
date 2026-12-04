@@ -115,6 +115,20 @@ def save(cur, market: str, row: Dict) -> None:
          row.get("best_what"), (row.get("error") or None) and str(row["error"])[:255]))
 
 
+UNFINISHED = "scan did not finish (process killed, likely out of memory); retried when stale again"
+
+
+def mark_started(cur, market: str) -> None:
+    """Stamp the market as scanned BEFORE its scan, with an error that a finished scan overwrites. A scan
+    the kernel OOM-kills never reaches save(); without this stamp that market stays the stalest, is first
+    in line on every run and kills every run (seen 2026-12-04 on the web box). Earlier leads are kept."""
+    from app.research import rsi
+    cur.execute(
+        "INSERT INTO app_rsi_scout (market, family, scanned_at, error) VALUES (%s,%s,%s,%s) "
+        "ON DUPLICATE KEY UPDATE scanned_at=VALUES(scanned_at), error=VALUES(error)",
+        (market, rsi.family(market), _now(), UNFINISHED))
+
+
 def candidates(cur, stale_hours: float) -> List[str]:
     """Researchable binary markets with candles, least recently scanned first, skipping fresh scans."""
     from app import repository as repo
@@ -135,6 +149,9 @@ def run(conn, markets: Optional[Iterable[str]] = None, max_markets: int = 50, st
     done = 0
     for market in todo[:max_markets]:
         t0 = time.time()
+        mark_started(cur, market)
+        conn.commit()
+        print("[scout] %s start" % market, flush=True)
         try:
             row = scan_market(cur, market)
         except Exception as e:  # noqa: BLE001 - one bad market never stops the pass
