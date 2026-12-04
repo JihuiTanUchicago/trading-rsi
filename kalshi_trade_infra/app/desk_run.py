@@ -3,8 +3,8 @@
 Reads the full Kalshi tape that data_pipeline.kalshi_tape (collector box) writes, and the reports the
 live and paper strategies already write. No orders. Writes
 
-    s3://<datalake>/research-watch/desk/cells/date=YYYY-MM-DD.parquet   per (event, cell) sums of settled prints
-    s3://<datalake>/research-watch/desk/leads.json                      frozen leads (never re-frozen, never tuned)
+    s3://<datalake>/research-watch/desk/cells_v2/date=YYYY-MM-DD.parquet  per (event, cell) sums of capped fills
+    s3://<datalake>/research-watch/desk/leads_v2.json                    frozen leads (never re-frozen, never tuned)
     s3://<datalake>/research-watch/desk/scan/date=YYYY-MM-DD.json       the day's board
     s3://<datalake>/research-watch/desk/latest.json                     book: account, strategies, actions, scan
     s3://<datalake>/research-watch/desk/report.md                       the same, for people
@@ -33,6 +33,11 @@ from app.services import desk_scan as ds
 
 BUCKET = os.getenv("DATALAKE_BUCKET", "kalshi-trade-datalake-568386354218-us-east-1")
 PREFIX = "research-watch/desk"
+# v2 (2026-12-04): cells carry back-of-queue, size-capped fills (desk_scan docstring). v1 cells and
+# their leads (cells/, leads.json) measured all-volume P&L, the wrong unit for a 3-contract desk; they
+# stay on S3 for the record and are never read again.
+CELLS = PREFIX + "/cells_v2"
+LEADS_KEY = PREFIX + "/leads_v2.json"
 SCAN_DAYS = int(os.getenv("TAU_DESK_SCAN_DAYS", "60"))
 HOLD_DAYS = int(os.getenv("TAU_DESK_HOLD_DAYS", "14"))
 MAX_NEW_LEADS = int(os.getenv("TAU_DESK_MAX_NEW_LEADS", "8"))
@@ -98,7 +103,7 @@ def build_cells(s3, day: str, keys: Dict[str, Dict], category_of: Dict[str, str]
     cells, unsettled = ds.cells_for_tape(df, markets, category_of)
     buf = io.BytesIO()
     cells.to_parquet(buf, index=False)
-    s3.put_object(Bucket=BUCKET, Key="%s/cells/date=%s.parquet" % (PREFIX, day), Body=buf.getvalue())
+    s3.put_object(Bucket=BUCKET, Key="%s/date=%s.parquet" % (CELLS, day), Body=buf.getvalue())
     return dict(day=day, prints=len(df), cells=len(cells), unsettled_markets=len(unsettled))
 
 
@@ -106,7 +111,7 @@ def refresh_cells(s3) -> List[Dict]:
     keys = _list(s3, PREFIX + "/tape/")
     days = sorted({k.split("date=")[1][:10] for k in keys if "date=" in k})
     markets = _list(s3, PREFIX + "/markets/")
-    cells = _list(s3, PREFIX + "/cells/")
+    cells = _list(s3, CELLS + "/")
     category_of = _json(s3, PREFIX + "/series.json.gz", gz=True) or {}
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=SCAN_DAYS + 2)).isoformat()
     done = []
@@ -114,7 +119,7 @@ def refresh_cells(s3) -> List[Dict]:
         if day < cutoff:
             continue
         mk = markets.get("%s/markets/date=%s.json.gz" % (PREFIX, day))
-        ck = cells.get("%s/cells/date=%s.parquet" % (PREFIX, day))
+        ck = cells.get("%s/date=%s.parquet" % (CELLS, day))
         if mk is None or (ck is not None and ck["LastModified"] >= mk["LastModified"]):
             continue
         t0 = time.time()
@@ -129,7 +134,7 @@ def refresh_cells(s3) -> List[Dict]:
 def load_cells(s3) -> pd.DataFrame:
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=SCAN_DAYS)).isoformat()
     frames = []
-    for k in sorted(_list(s3, PREFIX + "/cells/")):
+    for k in sorted(_list(s3, CELLS + "/")):
         day = k.split("date=")[1][:10]
         if day < cutoff:
             continue
@@ -205,7 +210,7 @@ def main() -> None:
     s3 = _s3()
     now = time.time()
     out: Dict = dict(generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    ledger: Dict[str, Dict] = _json(s3, PREFIX + "/leads.json") or {}
+    ledger: Dict[str, Dict] = _json(s3, LEADS_KEY) or {}
     scan_info: Dict = {}
     if not a.book_only:
         out["cells_built"] = refresh_cells(s3)
@@ -226,7 +231,7 @@ def main() -> None:
             if not a.no_s3_write:
                 _put_json(s3, "%s/scan/date=%s.json" % (PREFIX, out["generated_at"][:10]),
                           dict(scan_info, board=ds.records(board.head(500)) if not board.empty else []))
-                _put_json(s3, PREFIX + "/leads.json", ledger)
+                _put_json(s3, LEADS_KEY, ledger)
             log("scan", {k: v for k, v in scan_info.items() if k != "top"})
     else:
         prev = _json(s3, PREFIX + "/latest.json") or {}

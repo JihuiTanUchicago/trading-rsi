@@ -9,11 +9,13 @@ card before any real money), retire (paper test that can no longer produce an an
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional
 
 START_USD = 50.74          # Todd's Kalshi balance when live trading started (2026-11-13)
 MENTION_FILTER_FROM = "2026-11-18T22:25:00Z"   # drop filter (#866) went live; the live kill rule counts from here
 MENTION_KILL_AT_EVENTS = 30
+POWER_Z = 1.645 + 0.842    # one-sided 5% test at 80% power (DESK_CHARTER.md rule 3)
 
 STRATEGIES: List[Dict] = [
     dict(id="mention-yes-seller-live", stage="live", report="research-watch/mention-pilot/latest.json",
@@ -46,6 +48,7 @@ DEAD: List[Dict] = [
     dict(family="Mention pricing by track record or LLM", why="track record Brier worse than price; all 4 taker rules lose", ref="mention-markets"),
     dict(family="LIP rewards on FX / commodities", why="adverse selection 5-10x the reward", ref="kalshi-liquidity-rewards"),
     dict(family="Mention YES seller split by earnings vs speech", why="2026 history: earnings +7c vs speech +10c at Q=3, the forward split was noise", ref="desk 2026-12-03"),
+    dict(family="Desk v1 leads: in-play late longshots (24 frozen 12-03/04, tennis/CS2/weather)", why="two scanner bugs, not an edge: all-volume weighting (at a 3-contract cap all-tape 5-20c late longshots go +2.2c -> -2.3c) and the #839 look-ahead again (a finished match's real close used as its end). Fixed, 10 tape days give 1 lead in 9,309 cells; ledger kept as leads.json, never read", ref="DESK_CHARTER.md"),
 ]
 
 
@@ -83,6 +86,15 @@ def mention_live_tally(events: List[Dict]) -> Dict:
     out = dict(events=len(done), contracts=round(q, 2), pnl=round(pnl, 2),
                c=round(100 * pnl / q, 2) if q else None, kill_at=MENTION_KILL_AT_EVENTS,
                open_events=sum(1 for e in events if not e.get("done")))
+    k = len(done)
+    if k >= 2 and q > 0:
+        # event-clustered se, and the events a +4c true edge needs to show at 80% power: the 30-event
+        # kill rule is a safety stop, not a verdict (charter rule 3)
+        m = pnl / q
+        rss = sum((e["pnl"] - m * e["contracts"]) ** 2 for e in done)
+        se = math.sqrt(rss * k / (k - 1)) / q
+        out["t"] = round(m / se, 2) if se > 0 else None
+        out["events_for_4c"] = int(math.ceil((POWER_Z * se * math.sqrt(k) / 0.04) ** 2))
     if len(done) < MENTION_KILL_AT_EVENTS:
         out["action"] = "keep"
     else:
@@ -96,8 +108,8 @@ def evaluate(sid: str, rep: Optional[Dict], extra: Optional[Dict] = None) -> Dic
     extra = extra or {}
     if sid == "mention-yes-seller-live":
         t = extra.get("tally") or {}
-        return dict(headline="%s settled events since the filter, %s contracts, %s c/contract ($%s); realized all-time $%s" % (
-            t.get("events"), t.get("contracts"), t.get("c"), t.get("pnl"), rep.get("realized_pnl")),
+        return dict(headline="%s settled events since the filter, %s contracts, %s c/contract (t %s, $%s); a +4c edge needs ~%s events to show; realized all-time $%s" % (
+            t.get("events"), t.get("contracts"), t.get("c"), t.get("t"), t.get("pnl"), t.get("events_for_4c"), rep.get("realized_pnl")),
             action=t.get("action", "keep"), halted=rep.get("halted"), open_events=t.get("open_events"))
     if sid == "btc-maker-r5.1-live":
         acc = rep.get("account") or {}
@@ -122,10 +134,14 @@ def evaluate(sid: str, rep: Optional[Dict], extra: Optional[Dict] = None) -> Dic
     if sid == "btc-99c-favorite-bid":
         f = rep.get("forward") or {}
         v = str(rep.get("verdict") or "")
-        action = "escalate" if v.startswith("pass") else ("stop" if v.startswith("fail") else "keep")
+        action = "escalate" if v.lower().startswith("pass") else ("stop" if v.lower().startswith("fail") else "keep")
         return dict(headline="%s fills, %s c/contract, t %s (%s)" % (f.get("fills"), round(f.get("mean_c") or 0, 3), round(f.get("t") or 0, 2), v),
                     action=action, verdict=v)
     return dict(headline="", action="keep")
+
+
+def _r(x, nd: int = 1):
+    return None if x is None else round(float(x), nd)
 
 
 def lead_row(lead: Dict, fwd: Dict) -> Dict:
@@ -135,9 +151,10 @@ def lead_row(lead: Dict, fwd: Dict) -> Dict:
         lead["level"], lead["group"], lead["cell"], lead["dims"]),
         rule="Forward on events first seen after %s; one look at %s events, pass = c > 0 with p < 0.05." % (
             lead.get("frozen_at"), fwd.get("judge_at")),
-        headline="discovery %+.2fc (t %.1f, %d ev), holdout %+.2fc (t %.1f); forward %s ev %s c" % (
-            lead.get("d_c") or 0, lead.get("d_t") or 0, lead.get("d_events") or 0, lead.get("h_c") or 0, lead.get("h_t") or 0,
-            fwd.get("events"), None if fwd.get("c") is None else round(fwd["c"], 2)),
+        headline="discovery %+.2fc (t %.1f, %d ev, takers won %s of %s priced), holdout %+.2fc (t %.1f); forward %s/%s ev %s c" % (
+            lead.get("d_c") or 0, lead.get("d_t") or 0, lead.get("d_events") or 0, _r(lead.get("d_taker_wins")),
+            _r(lead.get("d_priced_wins")), lead.get("h_c") or 0, lead.get("h_t") or 0,
+            fwd.get("events"), fwd.get("judge_at"), None if fwd.get("c") is None else round(fwd["c"], 2)),
         action=action, forward=fwd)
 
 
@@ -161,8 +178,9 @@ def markdown(book: Dict) -> str:
     L += ["", "## Scan", "", "%s tape days, %s cells tested, %s leads (holdout from %s)." % (
         sc.get("days"), sc.get("tested"), sc.get("leads"), sc.get("holdout_from"))]
     for r in (sc.get("top") or [])[:15]:
-        L.append("- %s %s %s [%s]: disc %+.2fc t %.1f (%d ev), hold %s t %s" % (
+        L.append("- %s %s %s [%s]: disc %+.2fc t %.1f (%d ev; takers won %s vs %s priced; all-volume %s c), hold %s t %s" % (
             r["level"], r["group"], r["cell"], r["dims"], r.get("d_c") or 0, r.get("d_t") or 0, r.get("d_events") or 0,
+            _r(r.get("d_taker_wins")), _r(r.get("d_priced_wins")), _r(r.get("d_volume_c"), 2),
             None if r.get("h_c") is None else round(r["h_c"], 2), None if r.get("h_t") is None else round(r["h_t"], 1)))
     L += ["", "## Dead (never re-test)", ""] + ["- %s: %s [%s]" % (d["family"], d["why"], d["ref"]) for d in DEAD]
     return "\n".join(L) + "\n"
