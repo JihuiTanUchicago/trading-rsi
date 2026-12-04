@@ -1,5 +1,19 @@
 # PLAN
 
+## Desk self-review: charter, scanner v2 in the unit we trade, look-ahead fixed (2026-12-04)
+Todd 2026-12-04 03:08Z asked for a self-review of the methodology. Full write-up and rules: `DESK_CHARTER.md`.
+- Two bugs in the desk's own scanner made all 24 v1 leads: all-volume weighting and the #839 look-ahead
+  again. The bug: `ex_ante_end` took a settled match's actual close whenever it came before the schedule.
+- v2 (`desk_scan.py`):
+  - fills are back-of-queue (level cleared within 60s), capped at 3 contracts per market x side x band x ttc;
+  - there is no price improvement;
+  - a lead also needs a tail z ≤ -1.645 (takers won fewer markets than priced);
+  - `judge_at` is power-sized (half the discovery effect, 80% power);
+  - ttc is anchored to `expected_expiration_time` for any market that can close early.
+- Result on the 10 local tape days: 1 lead in 9,309 cells (Politics yes/10-20).
+- S3 paths: cells go to `desk/cells_v2/` and the ledger to `desk/leads_v2.json`. The v1 cells and `leads.json` are kept unread.
+- Mention pilot power: a +4c edge needs about 185 events. The book row now shows `events_for_4c`.
+
 ## Prop desk: full-tape structural scan, frozen leads, book with kill rules (2026-12-03)
 Todd 2026-12-03 02:07Z: "You shouldn't rely on me much to evolve your quant strategies... imagine yourself
 as a prop trading firm." The desk replaces idea-by-idea hunts with one standing loop. Research only: no
