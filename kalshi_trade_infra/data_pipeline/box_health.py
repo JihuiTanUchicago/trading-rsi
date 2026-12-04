@@ -102,8 +102,27 @@ def read_peak(cgroup: str) -> Optional[int]:
         return None
 
 
-def unit_problems(u: Dict[str, str], peak: Optional[int]) -> List[Tuple[str, str, str]]:
-    """(key, severity, message) for one service's show block."""
+def read_stat(cgroup: str) -> Dict[str, int]:
+    """The cgroup's memory.stat (anon = the process's own memory, file = page cache it can drop)."""
+    out: Dict[str, int] = {}
+    if not cgroup:
+        return out
+    try:
+        with open("/sys/fs/cgroup" + cgroup + "/memory.stat") as f:
+            for line in f:
+                k, _, v = line.partition(" ")
+                n = _int(v.strip())
+                if n is not None:
+                    out[k] = n
+    except OSError:
+        pass
+    return out
+
+
+def unit_problems(u: Dict[str, str], peak: Optional[int], anon: Optional[int] = None) -> List[Tuple[str, str, str]]:
+    """(key, severity, message) for one service's show block. With ``anon`` (memory.stat) the memory check
+    counts only the process's own memory: MemoryCurrent and memory.peak include page cache, which the kernel
+    drops at the cap, so a recorder writing big hourly files sits at 100% while far from an OOM kill."""
     name = u.get("Id", "?")
     out = []
     active, result = u.get("ActiveState", ""), u.get("Result", "success")
@@ -113,7 +132,11 @@ def unit_problems(u: Dict[str, str], peak: Optional[int]) -> List[Tuple[str, str
         out.append((name + "|failed", "high", "%s failed (result %s)" % (name, result)))
     cap = _int(u.get("MemoryMax"))
     cur = _int(u.get("MemoryCurrent"))
-    if cap:
+    if cap and anon is not None:
+        if anon >= MEM_WARN * cap:
+            out.append((name + "|mem", "medium", "%s own memory (anon) at %s of its %s cap (%.0f%%); page cache "
+                        "not counted" % (name, _mb(anon), _mb(cap), 100.0 * anon / cap)))
+    elif cap:
         used = max(cur or 0, peak or 0)
         if used >= MEM_WARN * cap:
             out.append((name + "|mem", "medium", "%s memory at %s of its %s cap (%.0f%%)"
@@ -243,7 +266,8 @@ def main() -> None:  # pragma: no cover - thin I/O shell; the decisions above ar
                                       text=True, timeout=30).stdout) if units_list else []
     problems: List[Tuple[str, str, str]] = []
     for u in shows:
-        problems.extend(unit_problems(u, read_peak(u.get("ControlGroup", ""))))
+        st = read_stat(u.get("ControlGroup", ""))
+        problems.extend(unit_problems(u, read_peak(u.get("ControlGroup", "")), st.get("anon")))
     for line in oom_lines(last_ts):
         problems.append(("kernel-oom|%d" % int(now // 3600), "high", "kernel OOM killer: " + line))
     problems.extend(disk_problems("/"))
@@ -295,7 +319,9 @@ def main() -> None:  # pragma: no cover - thin I/O shell; the decisions above ar
                   problems=[dict(key=k, severity=s, message=m) for k, s, m in problems],
                   healed_now=healed, healed_ever=state.get("healed") or {},
                   memory=[dict(unit=u.get("Id"), current=_int(u.get("MemoryCurrent")), cap=_int(u.get("MemoryMax")),
-                               peak=read_peak(u.get("ControlGroup", "")), state=u.get("ActiveState"),
+                               peak=read_peak(u.get("ControlGroup", "")),
+                               anon=read_stat(u.get("ControlGroup", "")).get("anon"),
+                               file=read_stat(u.get("ControlGroup", "")).get("file"), state=u.get("ActiveState"),
                                result=u.get("Result"), restarts=_int(u.get("NRestarts"))) for u in shows])
     try:
         s3.put_object(Bucket=BUCKET, Key="research-watch/infra/health/%s.json" % box,
