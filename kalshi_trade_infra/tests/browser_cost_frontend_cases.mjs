@@ -325,7 +325,14 @@ export function browserCostCases({name, frontend, Element, dashboard}) {
       assert.ok(scrolled >= 1, 'the strip showing is marked again on a resize');
       delete now.dispatchEvent; delete f.document.querySelector;
       f.clearTimers(); f.timeouts.clear();
-      await settle(); gc(); await settle(); gc();
+      // A WeakRef keeps its target alive until the end of the job that last deref'd it, and one gc() can leave a
+      // freshly unreachable tree for the next cycle; both made this check fail once in a while on CI (2026-12-03).
+      // So collect across real macrotask turns, up to a bounded number of rounds: a page still held stays held
+      // through all of them, so the check keeps its teeth.
+      await settle();
+      for (let i = 0; i < 8 && (record.deref() !== undefined || strip.deref() !== undefined); i++) {
+        await new Promise((r) => setTimeout(r, 0)); gc();
+      }
       assert.equal(record.deref(), undefined, "Home's track record (and the page it was on) let go");
       assert.equal(strip.deref(), undefined, "the first page's tab strip let go");
     } finally {

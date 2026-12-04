@@ -1,4 +1,5 @@
 // Reused frozen86 workspace regressions, targeted at Meridian; current Funds behavior is reconciled.
+import {CONTEXT_CLOCK} from './pinned_clock.mjs';  // first: every later module reads the pinned clock
 import assert, {visible} from './assert_text.mjs';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -283,6 +284,7 @@ function frontend({fetchImpl, brokerMount, stripeLoader, search = '', matchMedia
     },
     ...globals,  // page globals a check stands in for (a counting Intl)
   });
+  if (!globals.Date) vm.runInContext(CONTEXT_CLOCK, context);  // the suite's pinned clock (pinned_clock.mjs), unless a check brings its own
   const boot = '  setupGlossary();\n  render();';
   assert.equal(source.split(boot).length, 2, 'the harness replaces only automatic boot');
   vm.runInContext(source.replace(boot, 'if (globalThis.testStripeLoader) loadStripe = globalThis.testStripeLoader; globalThis.frontend = ' + exposing(EXPOSE) + ';'), context);
