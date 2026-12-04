@@ -180,7 +180,7 @@ export function unmarkedPositionCases({name, frontend}) {
 export function pastCloseCases({name, frontend, strategyFrontend, detailStrategy, dashboard}) {
   const settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
   // Today's time after "today", or another day's date with it, always with a zone (settleAt, CLOSE_FORM's settleDay).
-  const AT = '(?:[A-Z][a-z]{2} \\d{1,2}, |[Tt]oday, )?\\d\\d:\\d\\d \\S+';
+  const AT = '(?:[A-Z][a-z]{2} \\d{1,2}, |[Tt]oday, |[Tt]omorrow, )?\\d\\d:\\d\\d \\S+';  // a close minutes away can be tomorrow near midnight
   // A close later today says "today" (walk 2026-11-01: Deploy's Settles column read "Nov 3, 09:00 CST" over a bare
   // "15:25 CST" to a reader back after days away). Only checked when "soon" is today on this runner's clock.
   const isToday = (iso) => new Date(iso).toDateString() === new Date(Date.now()).toDateString();
