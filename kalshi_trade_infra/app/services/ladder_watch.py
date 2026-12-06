@@ -16,6 +16,8 @@ Structures (all inside one event, from the /markets rows of that event):
   so buying every YES pays $1 and buying every NO pays N - 1.
 - cross: a spread ladder (KX...SPREAD, full game) is preceded by the same team's game-winner market
   (KX...GAME): winning by over X implies winning.
+- pair: a game-winner event (KX...GAME) with exactly two team legs, no draw (basketball, college football):
+  exactly one pays, so YES on both pays $1 and NO on both pays $1.
 
 A break is net of the taker fee for one QTY-contract order per leg (Kalshi ceils each order to the
 cent), and every leg must show at least QTY contracts at the price used.
@@ -67,7 +69,7 @@ def structures(markets: Iterable[Dict]) -> Dict[str, List]:
         if m.get("event_ticker") and m.get("ticker"):
             by_event[m["event_ticker"]].append(m)
             tick[m["ticker"]] = m
-    out: Dict[str, List] = {"ladder": [], "bracket": [], "cross": []}
+    out: Dict[str, List] = {"ladder": [], "bracket": [], "cross": [], "pair": []}
     for e, ms in by_event.items():
         groups: Dict[str, List[Dict]] = defaultdict(list)
         for m in ms:
@@ -88,6 +90,8 @@ def structures(markets: Iterable[Dict]) -> Dict[str, List]:
                     game = tick.get("%s-%s-%s" % (series.replace("SPREAD", "GAME"), e[len(series) + 1:], subj))
                     if game is not None and st <= {"greater", "greater_or_equal"}:
                         out["cross"].append(("%s|%s" % (e, subj), [game] + legs))
+        if e.split("-")[0].endswith("GAME") and len(ms) == 2 and len(groups) == 2 and all(groups):
+            out["pair"].append((e, sorted(ms, key=lambda m: m["ticker"])))
         st_all = {m.get("strike_type") for m in ms}
         if "between" in st_all and st_all <= {"between", "less", "greater"}:
             lo = [m for m in ms if m.get("strike_type") == "less"]
@@ -128,17 +132,17 @@ def breaks(markets: Iterable[Dict], fee: Callable[[int, float], float], qty: int
                     out.append(dict(kind=kind, key=key, buy_yes=legs[best_i]["ticker"], buy_no=legs[j]["ticker"],
                                     ask=best_a, bid=b, net=round(net, 4),
                                     exp=legs[j].get("expected_expiration_time") or legs[j].get("close_time")))
-    for key, legs in s["bracket"]:
+    for label, key, legs in [("bracket", k, v) for k, v in s["bracket"]] + [("pair", k, v) for k, v in s["pair"]]:
         q = [quote(m) for m in legs]
         exp = legs[0].get("expected_expiration_time") or legs[0].get("close_time")
         if all(x[2] is not None and x[3] >= qty for x in q):
             net = 1.0 - sum(x[2] + _fee(fee, x[2], qty) for x in q)
             if net > 1e-9:
-                out.append(dict(kind="bracket_buy", key=key, legs=len(legs), net=round(net, 4), exp=exp))
+                out.append(dict(kind=label + "_buy", key=key, legs=len(legs), net=round(net, 4), exp=exp))
         if all(x[0] is not None and x[1] >= qty for x in q):
             net = sum(x[0] - _fee(fee, 1.0 - x[0], qty) for x in q) - 1.0
             if net > 1e-9:
-                out.append(dict(kind="bracket_sell", key=key, legs=len(legs), net=round(net, 4), exp=exp))
+                out.append(dict(kind=label + "_sell", key=key, legs=len(legs), net=round(net, 4), exp=exp))
     return out
 
 

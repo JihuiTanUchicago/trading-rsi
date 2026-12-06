@@ -76,3 +76,16 @@ def test_watch_poll_with_fake_api():
     assert len(w.poll()) == 1 and len(w.poll()) == 1
     w.tracker.update([], 1e12)
     assert calls and w.polls == 2
+
+
+def test_game_pair_both_sides():
+    e = "KXNBAGAME-26DEC07ATLMIA"
+    rows = [mk(e + "-ATL", e, None, bid=0.55, ask=0.56), mk(e + "-MIA", e, None, bid=0.52, ask=0.53)]
+    b = lw.breaks(rows, taker_fee_dollars)          # bids sum 1.07: NO on both costs 0.93, pays 1
+    assert [x["kind"] for x in b] == ["pair_sell"]
+    assert abs(b[0]["net"] - round(0.07 - (taker_fee_dollars(3, 0.45) + taker_fee_dollars(3, 0.48)) / 3, 4)) < 1e-9
+    rows = [mk(e + "-ATL", e, None, bid=0.40, ask=0.41), mk(e + "-MIA", e, None, bid=0.50, ask=0.51)]
+    assert [x["kind"] for x in lw.breaks(rows, taker_fee_dollars)] == ["pair_buy"]
+    rows = [mk(e + "-ATL", e, None, bid=0.48, ask=0.50), mk(e + "-MIA", e, None, bid=0.50, ask=0.52)]
+    assert lw.breaks(rows, taker_fee_dollars) == []
+    assert lw.structures(rows[:1])["pair"] == []
