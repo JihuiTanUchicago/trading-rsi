@@ -1,0 +1,11 @@
+[Unit]
+Description=PAPER ladder-consistency watcher (app.ladder_watch_run): public top of book and sizes of sports and long-tail ladder, bracket and game-vs-spread events every 2 min, breaks tracked across snapshots, results to S3 research-watch/ladder-watch/. Never places an order. Runs on the WEB box; each run lasts at most 4h.
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=/opt/kalshi
+Nice=10
+MemoryMax=512M
+TimeoutStopSec=60
+KillSignal=SIGTERM
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.ladder_watch_run >> /opt/kalshi/logs/ladder_watch.log 2>&1'

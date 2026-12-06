@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep the paper ladder watcher running: start it again 20s after each run ends (app.ladder_watch_run exits by itself after 4h).
+[Timer]
+OnBootSec=4min
+OnActiveSec=1min
+OnUnitInactiveSec=20s
+Unit=tau-ladder-watch.service
+[Install]
+WantedBy=timers.target
