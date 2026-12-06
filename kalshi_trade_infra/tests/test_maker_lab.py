@@ -248,3 +248,27 @@ def test_a_confirmed_policy_is_tracked_on_settled_pnl_at_tradable_size():
     assert [o["added"] for o in out] == [2] and s["hours"] == 5 and s["losing_hours"] == 3
     assert s["trading_pnl"] == 1.0 and s["peak_collateral"] == 150.0 and s["settled_c_per_contract"] == 0.02
     assert lab.track(runs, conf, book, evaluate, at, limit=3, log=lambda m: None) == []   # nothing new archived
+
+
+def test_a_preregistered_variant_is_tracked_on_settled_pnl_only_from_its_start():
+    """Added 2026-12-06: hand-built unwind variants are scored forward from the hour they were added."""
+    start = int((H0 + timedelta(hours=4)).timestamp())
+    reg = ({"series": "KXBTC", "name": "r5.1+unwind", "start": start,
+            "policy": {"series": "KXBTC", "quote_size": 10.0, "max_inventory": 10.0, "unwind_until_close_s": 60}},)
+    seen = []
+
+    def evaluate(policy, hours, workers=1):
+        seen.append((policy, [int(h.timestamp()) for h in hours]))
+        rows = _rows(hours, lambda i: 1.0)
+        for r in rows:
+            r["trading_pnl"], r["peak_collateral"] = 1.0, 50.0
+        return rows
+
+    at = datetime.fromtimestamp(start + 3 * 3600, timezone.utc)
+    book = lab.TrackBook()
+    out = lab.track([], lab.ConfirmBook([]), book, evaluate, at, limit=5, log=lambda m: None, registered=reg)
+    assert [o["added"] for o in out] == [3] and seen[0][1][0] == start
+    assert seen[0][0]["unwind_until_close_s"] == 60 and seen[0][0]["quote_size"] == 10.0   # frozen, not resized
+    tr = book.doc["tracks"][out[0]["key"]]
+    assert tr["registered"] and tr["summary"]["trading_pnl"] == 3.0
+    assert lab.track([], lab.ConfirmBook([]), book, evaluate, at, limit=5, log=lambda m: None, registered=reg) == []

@@ -1,5 +1,6 @@
 """Passive market making: the filed LIP scoring rule, the quoting policy, the queue-aware replay
 venue, and one end-to-end replay over a synthetic tick archive."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -413,3 +414,19 @@ def test_reward_series_cover_crypto_lead_and_the_fx_commodity_15m_books():
     assert {"KXCRYPTOLEAD15M", "KXEURUSD15M", "KXBRENT15M", "KXCOPPER15M"} <= set(lip_programs.REWARD_SERIES)
     assert set(lip_programs.REWARD_SERIES) <= set(lip_programs.FEE_SERIES)
     assert tick_recorder.LIP_SERIES == lip_programs.REWARD_SERIES
+
+
+def test_inside_the_pull_window_an_unwind_policy_quotes_only_the_side_back_to_flat():
+    q = Quote(YES, 0, 0.40, 0.44, 100, 100)
+    old = MakerConfig(pull_before_close_s=1200, max_inventory=10, quote_size=10)
+    assert maker_quotes(_inst(), q, None, 6.0, 900, old) == []            # the old rule pulls everything
+    cfg = replace(old, unwind_until_close_s=60)
+    long_ = maker_quotes(_inst(), q, None, 6.0, 900, cfg)                  # long YES: only the NO bid, x6
+    assert [(d.instrument.outcome, d.qty) for d in long_] == [("no", 6.0)]
+    short = maker_quotes(_inst(), q, None, -4.0, 900, cfg)                 # long NO: only the YES bid, x4
+    assert [(d.instrument.outcome, d.qty) for d in short] == [("yes", 4.0)]
+    assert maker_quotes(_inst(), q, None, 0.0, 900, cfg) == []             # flat: nothing to unwind
+    assert maker_quotes(_inst(), q, None, 6.0, 30, cfg) == []              # past the unwind stop
+    rich = replace(cfg, min_edge=0.05)
+    assert maker_quotes(_inst(), q, 0.42, 6.0, 900, rich) == []            # NO at 56c vs fair 58c: short of 5c
+    assert len(maker_quotes(_inst(), q, 0.42, 6.0, 900, replace(rich, unwind_min_edge=0.0))) == 1

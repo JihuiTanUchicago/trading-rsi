@@ -61,6 +61,12 @@ class MakerConfig:
     max_secs_to_close: Optional[float] = None    # skip contracts further than this from their close
     pull_move_bp: Optional[float] = None         # pull a contract's quotes after an underlying move this big
     pull_cooldown_s: float = 10.0
+    # Inside the pull window (secs_to_close < pull_before_close_s), keep quoting the side that works a
+    # held inventory back to flat until this many seconds before the close, instead of pulling it all
+    # and carrying the inventory into settlement as an outright bet. None = pull everything (old rule).
+    unwind_until_close_s: Optional[float] = None
+    # The unwind side's own edge floor (None = min_edge). Lower it to unload faster.
+    unwind_min_edge: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -89,7 +95,13 @@ def maker_quotes(yes: Instrument, quote: Optional[Quote], fair: Optional[float],
     if cfg.rewarded_only and not rewarded:
         return []
     if secs_to_close is not None and secs_to_close < cfg.pull_before_close_s:
-        return []
+        if cfg.unwind_until_close_s is None or abs(inventory) <= _EPS or secs_to_close < cfg.unwind_until_close_s:
+            return []
+        # Unwind only: no room on the side that adds, the reducing side capped at the inventory held.
+        cfg = replace(cfg, max_inventory=0.0, quote_size=min(cfg.quote_size, abs(inventory)),
+                      min_edge=cfg.min_edge if cfg.unwind_min_edge is None else cfg.unwind_min_edge,
+                      pull_before_close_s=0.0, unwind_until_close_s=None)
+        return maker_quotes(yes, quote, fair, inventory, secs_to_close, cfg, rewarded)
     if secs_to_close is not None and cfg.max_secs_to_close is not None and secs_to_close > cfg.max_secs_to_close:
         return []
     payout = getattr(yes.terms, "payout", 1.0) or 1.0
