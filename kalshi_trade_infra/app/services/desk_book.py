@@ -5,7 +5,8 @@ each strategy already writes; app.desk_run reads those reports and the Kalshi ac
 Stages: live (real money), stopped (was live, halted by a rule), paper (forward test on public data,
 one pre-registered look), lead (scan found it, frozen, forward accruing), dead.
 Actions: keep, stop (a kill rule fired), judge (the one look is due), escalate (passed: needs Todd's
-card before any real money), retire (paper test that can no longer produce an answer).
+card before any real money), retire (paper test that can no longer produce an answer), park (a lead
+whose one look is too far away to wait on; still judged if its events come back).
 """
 from __future__ import annotations
 
@@ -48,6 +49,8 @@ DEAD: List[Dict] = [
     dict(family="Mention pricing by track record or LLM", why="track record Brier worse than price; all 4 taker rules lose", ref="mention-markets"),
     dict(family="LIP rewards on FX / commodities", why="adverse selection 5-10x the reward", ref="kalshi-liquidity-rewards"),
     dict(family="Mention YES seller split by earnings vs speech", why="2026 history: earnings +7c vs speech +10c at Q=3, the forward split was noise", ref="desk 2026-12-03"),
+    dict(family="Copy the last Kalshi taker (every category, first print per market x side x band x ttc)", why="loses 1-5c/contract after fee + 1c everywhere on 10 tape days (sports -3.2c t -77): takers are not informed on average", ref="desk 2026-12-06"),
+    dict(family="Polymarket price as fair value for Kalshi NBA/NHL/NFL games (taker)", why="259 games, 7M prints: Kalshi predicts better than Polymarket's 1-min history (Brier .217 vs .224); trading toward PM loses 2-5c at every threshold", ref="desk 2026-12-06"),
     dict(family="Desk v1 leads: in-play late longshots (24 frozen 12-03/04, tennis/CS2/weather)", why="two scanner bugs, not an edge: all-volume weighting (at a 3-contract cap all-tape 5-20c late longshots go +2.2c -> -2.3c) and the #839 look-ahead again (a finished match's real close used as its end). Fixed, 10 tape days give 1 lead in 9,309 cells; ledger kept as leads.json, never read", ref="DESK_CHARTER.md"),
 ]
 
@@ -144,9 +147,14 @@ def _r(x, nd: int = 1):
     return None if x is None else round(float(x), nd)
 
 
-def lead_row(lead: Dict, fwd: Dict) -> Dict:
-    """A frozen scan lead as a book row; a forward pass escalates to Todd, a fail kills it."""
+def lead_row(lead: Dict, fwd: Dict, park_after_days: float = 120) -> Dict:
+    """A frozen scan lead as a book row; a forward pass escalates to Todd, a fail kills it, and a lead
+    whose one look is more than park_after_days away (or that gets no forward events at all after a
+    week) is parked: its cell stays frozen and is judged if events come back, but nobody waits on it."""
     action = {"pass": "escalate", "fail": "stop"}.get(fwd.get("verdict"), "keep")
+    eta = fwd.get("eta_days", 0)
+    if action == "keep" and (eta is None or eta > park_after_days):
+        action = "park"
     return dict(id="lead-" + lead["id"], stage="lead", what="%s %s: rest against %s takers (%s)" % (
         lead["level"], lead["group"], lead["cell"], lead["dims"]),
         rule="Forward on events first seen after %s; one look at %s events, pass = c > 0 with p < 0.05." % (
@@ -154,7 +162,8 @@ def lead_row(lead: Dict, fwd: Dict) -> Dict:
         headline="discovery %+.2fc (t %.1f, %d ev, takers won %s of %s priced), holdout %+.2fc (t %.1f); forward %s/%s ev %s c" % (
             lead.get("d_c") or 0, lead.get("d_t") or 0, lead.get("d_events") or 0, _r(lead.get("d_taker_wins")),
             _r(lead.get("d_priced_wins")), lead.get("h_c") or 0, lead.get("h_t") or 0,
-            fwd.get("events"), fwd.get("judge_at"), None if fwd.get("c") is None else round(fwd["c"], 2)),
+            fwd.get("events"), fwd.get("judge_at"), None if fwd.get("c") is None else round(fwd["c"], 2))
+        + ("" if fwd.get("eta_days") in (None, 0) else ", look in ~%s days" % fwd["eta_days"]),
         action=action, forward=fwd)
 
 
@@ -168,7 +177,7 @@ def markdown(book: Dict) -> str:
             ", ".join("%s: $%.2f" % kv for kv in sorted((a.get("shards") or {}).items()))))
     else:
         L.append("**Kalshi account unreadable this run.**")
-    acts = [s for s in book.get("strategies", []) if s.get("action") not in ("keep", None)]
+    acts = [s for s in book.get("strategies", []) if s.get("action") not in ("keep", "park", None)]
     L += ["", "## Actions", ""]
     L += ["- **%s** %s: %s" % (s["action"].upper(), s["id"], s.get("headline", "")) for s in acts] or ["- none: every rule says keep"]
     L += ["", "## Book", "", "| strategy | stage | now | rule |", "|---|---|---|---|"]

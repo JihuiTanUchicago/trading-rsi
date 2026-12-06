@@ -37,6 +37,8 @@ PREFIX = "research-watch/desk"
 # their leads (cells/, leads.json) measured all-volume P&L, the wrong unit for a 3-contract desk; they
 # stay on S3 for the record and are never read again.
 CELLS = PREFIX + "/cells_v2"
+CELLS_EXTRA = PREFIX + "/cells_extra_v2"   # market age x session table (desk_scan.EXTRA_DIMS)
+PARK_AFTER_DAYS = int(os.getenv("TAU_DESK_PARK_AFTER_DAYS", "120"))
 LEADS_KEY = PREFIX + "/leads_v2.json"
 SCAN_DAYS = int(os.getenv("TAU_DESK_SCAN_DAYS", "60"))
 HOLD_DAYS = int(os.getenv("TAU_DESK_HOLD_DAYS", "14"))
@@ -101,10 +103,12 @@ def build_cells(s3, day: str, keys: Dict[str, Dict], category_of: Dict[str, str]
     del raw
     df = ds.add_state(df, {tk: m.get("event_ticker") for tk, m in markets.items() if m.get("event_ticker")})
     cells, unsettled = ds.cells_for_tape(df, markets, category_of)
-    buf = io.BytesIO()
-    cells.to_parquet(buf, index=False)
-    s3.put_object(Bucket=BUCKET, Key="%s/date=%s.parquet" % (CELLS, day), Body=buf.getvalue())
-    return dict(day=day, prints=len(df), cells=len(cells), unsettled_markets=len(unsettled))
+    extra, _ = ds.cells_for_tape(df, markets, category_of, dims=ds.EXTRA_DIMS)
+    for prefix, frame in ((CELLS_EXTRA, extra), (CELLS, cells)):   # main table last: its date marks the day done
+        buf = io.BytesIO()
+        frame.to_parquet(buf, index=False)
+        s3.put_object(Bucket=BUCKET, Key="%s/date=%s.parquet" % (prefix, day), Body=buf.getvalue())
+    return dict(day=day, prints=len(df), cells=len(cells), extra_cells=len(extra), unsettled_markets=len(unsettled))
 
 
 def refresh_cells(s3) -> List[Dict]:
@@ -112,6 +116,7 @@ def refresh_cells(s3) -> List[Dict]:
     days = sorted({k.split("date=")[1][:10] for k in keys if "date=" in k})
     markets = _list(s3, PREFIX + "/markets/")
     cells = _list(s3, CELLS + "/")
+    extra = {k.replace(CELLS_EXTRA, CELLS): v for k, v in _list(s3, CELLS_EXTRA + "/").items()}
     category_of = _json(s3, PREFIX + "/series.json.gz", gz=True) or {}
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=SCAN_DAYS + 2)).isoformat()
     done = []
@@ -120,6 +125,8 @@ def refresh_cells(s3) -> List[Dict]:
             continue
         mk = markets.get("%s/markets/date=%s.json.gz" % (PREFIX, day))
         ck = cells.get("%s/date=%s.parquet" % (CELLS, day))
+        if ck is not None and "%s/date=%s.parquet" % (CELLS, day) not in extra:
+            ck = None   # built before the extra table existed
         if mk is None or (ck is not None and ck["LastModified"] >= mk["LastModified"]):
             continue
         t0 = time.time()
@@ -131,10 +138,11 @@ def refresh_cells(s3) -> List[Dict]:
     return done
 
 
-def load_cells(s3) -> pd.DataFrame:
+def load_cells(s3, prefix: str = CELLS, dims=None) -> pd.DataFrame:
+    dims = ds.CELL_DIMS if dims is None else dims
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=SCAN_DAYS)).isoformat()
     frames = []
-    for k in sorted(_list(s3, CELLS + "/")):
+    for k in sorted(_list(s3, prefix + "/")):
         day = k.split("date=")[1][:10]
         if day < cutoff:
             continue
@@ -142,9 +150,28 @@ def load_cells(s3) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame()
     C = pd.concat(frames, ignore_index=True)
-    for k in ["category", "series", "event"] + ds.CELL_DIMS:
+    for k in ["category", "series", "event"] + list(dims):
         C[k] = C[k].astype(str).astype("category")
     return C
+
+
+def lead_table(lead: Dict) -> str:
+    return "extra" if set(lead["dims"].split("/")) - set(ds.CELL_DIMS) else "main"
+
+
+def judge_eta_days(lead: Dict, fwd: Dict, now: float) -> Optional[float]:
+    """Days until the lead's one look. Its forward event rate once it has been frozen a week, else its
+    holdout rate (events per holdout day): a lead from a one-off cluster (an election night) shows a
+    rate that will never come back, and the forward rate exposes it."""
+    left = max(int(lead.get("judge_at") or ds.FORWARD_JUDGE_EVENTS) - int(fwd.get("events") or 0), 0)
+    if left == 0:
+        return 0.0
+    since = (now - float(lead.get("frozen_ts") or now)) / 86400
+    if since >= 7:
+        rate = (fwd.get("events") or 0) / since
+    else:
+        rate = (lead.get("h_events") or 0) / HOLD_DAYS
+    return round(left / rate, 1) if rate > 0 else None
 
 
 # -- leads -----------------------------------------------------------------------------------------
@@ -215,19 +242,27 @@ def main() -> None:
     if not a.book_only:
         out["cells_built"] = refresh_cells(s3)
         C = load_cells(s3)
+        CX = load_cells(s3, CELLS_EXTRA, ds.EXTRA_DIMS)
         if not C.empty:
             hold_from = now - HOLD_DAYS * 86400
             t0 = time.time()
-            board = ds.scan(C, hold_from)
+            parts = [ds.scan(C, hold_from, flag=False)]
+            if not CX.empty:
+                parts.append(ds.scan(CX, hold_from, views=ds.VIEWS_EXTRA, flag=False))
+            parts = [x for x in parts if not x.empty]
+            board = ds.flag_leads(pd.concat(parts, ignore_index=True)) if parts else pd.DataFrame()
             new = freeze_new(ledger, board, now) if not board.empty else []
             days = sorted({datetime.fromtimestamp(t, timezone.utc).date().isoformat() for t in C.t0.astype(float).iloc[::5000]})
-            scan_info = dict(days=len(days), first_day=days[0] if days else None, cells=len(C), tested=len(board),
-                             leads=int(board.lead.sum()) if not board.empty else 0, new_frozen=[r["id"] for r in new],
+            scan_info = dict(days=len(days), first_day=days[0] if days else None, cells=len(C), extra_cells=len(CX),
+                             tested=len(board), leads=int(board.lead.sum()) if not board.empty else 0,
+                             new_frozen=[r["id"] for r in new],
                              holdout_from=datetime.fromtimestamp(hold_from, timezone.utc).strftime("%Y-%m-%d"),
                              seconds=round(time.time() - t0, 1),
                              top=ds.records(board.head(40)) if not board.empty else [])
             for lid, lead in ledger.items():
-                lead["forward"] = ds.forward(C, lead)
+                table = CX if lead_table(lead) == "extra" else C
+                lead["forward"] = ds.forward(table, lead) if not table.empty else lead.get("forward") or {}
+                lead["forward"]["eta_days"] = judge_eta_days(lead, lead["forward"], now)
             if not a.no_s3_write:
                 _put_json(s3, "%s/scan/date=%s.json" % (PREFIX, out["generated_at"][:10]),
                           dict(scan_info, board=ds.records(board.head(500)) if not board.empty else []))
@@ -242,7 +277,7 @@ def main() -> None:
         rep = _json(s3, s["report"])
         rows.append(dict(s, **book.evaluate(s["id"], rep, dict(tally=tally))))
     for lead in ledger.values():
-        rows.append(book.lead_row(lead, lead.get("forward") or {}))
+        rows.append(book.lead_row(lead, lead.get("forward") or {}, PARK_AFTER_DAYS))
     out.update(account=acct, mention_tally=tally, strategies=rows, scan=scan_info, dead=book.DEAD)
     md = book.markdown(out)
     if a.no_s3_write:
