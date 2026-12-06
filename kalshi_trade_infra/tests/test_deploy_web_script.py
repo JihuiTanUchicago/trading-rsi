@@ -46,7 +46,7 @@ def _dry_run(tmp_path: Path, *, missing: str = "", large: bool = False):
                  "tau-btc-maker-pilot.timer", "tau-implication-watch.service", "tau-implication-watch.timer",
                  "tau-implication-map.service", "tau-implication-map.timer", "tau-desk.service", "tau-desk.timer",
                  "tau-order-guard.service", "tau-order-guard.timer", "tau-box-health-web.service",
-                 "tau-box-health-web.timer", "tau-ladder-watch.service", "tau-ladder-watch.timer", "tau-xvenue.service", "tau-xvenue.timer", "tau-scout.service",
+                 "tau-box-health-web.timer", "tau-ladder-watch.service", "tau-ladder-watch.timer", "tau-xvenue.service", "tau-xvenue.timer", "tau-settle-watch.service", "tau-settle-watch.timer", "tau-scout.service",
                  "tau-scout.timer"):
         (package / "scripts" / "systemd" / unit).write_text("[Unit]\n")
     git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",

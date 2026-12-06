@@ -18,8 +18,9 @@ never worked around):
 - trades   {"markets": [conditionId, ...], "start_ts": s, "end_ts": s, "base": optional data-api base}: the public
            trade tape of each market (data-api v2 trades, cursor paged, prints with timestamp, price, size, side,
            outcome, token) -> out/<id>/<conditionId>.json.gz. v1 was retired 2026-11-02.
-- probe    {"urls": [url, ...]}: raw GET of Polymarket pages (docs, API shapes), only on PROBE_HOSTS, the first
-           200 kB of each answer with its status -> out/<id>/probe.json.gz. For learning an API change on the box,
+- probe    {"urls": [url | {"url", "method", "json"}, ...]}: raw keyless GET/POST of public pages on PROBE_HOSTS
+           (Polymarket, and the settle sources of Kalshi markets Todd allowed 2026-12-06), the first
+           2 MB of each answer with its status -> out/<id>/probe.json.gz. For learning an API change on the box,
            which can reach Polymarket when the sandbox cannot.
 
 Timer tau-xvenue every 15 min; a run handles pending requests oldest first within DEADLINE_S.
@@ -42,7 +43,11 @@ BUCKET = os.getenv("DATALAKE_BUCKET", "kalshi-trade-datalake-568386354218-us-eas
 PREFIX = "research-watch/xvenue"
 DATA_API = os.getenv("TAU_POLYMARKET_DATA_API", "https://data-api.polymarket.com")
 DATA_API_V2 = os.getenv("TAU_POLYMARKET_DATA_API_V2", DATA_API + "/v2")
-PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com")
+PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com",
+               # settle sources of Kalshi markets (public pages, no login): Truth Social counts, YouTube charts
+               "rollcall.com", "www.rollcall.com", "truthsocial.com", "charts.youtube.com", "www.youtube.com",
+               "vercel.com", "openrouter.ai", "www.rottentomatoes.com")
+PROBE_MAX_BODY = 2_000_000
 PAUSE_S = 0.35
 PAGE = 500
 DEADLINE_S = float(os.getenv("TAU_XVENUE_DEADLINE_S", str(50 * 60)))
@@ -198,24 +203,28 @@ def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline
 
 
 def probe(req: Dict, fetch: Optional[Callable] = None, sleep=time.sleep) -> Dict:
-    """Raw keyless GETs of Polymarket pages, for learning an API change from the box."""
+    """Raw keyless requests to PROBE_HOSTS (public pages and the JSON they load), for learning a source's shape
+    from the box. An entry is a URL (GET) or {"url", "method": "GET"|"POST", "json": body}."""
     from urllib.parse import urlparse
     if fetch is None:
         import requests
 
-        def fetch(url):
-            r = requests.get(url, timeout=20, headers={"User-Agent": "research-client"})
+        def fetch(url, method="GET", body=None):
+            r = requests.request(method, url, json=body, timeout=20,
+                                 headers={"User-Agent": "Mozilla/5.0 (research-client)", "Accept": "*/*"})
             return r.status_code, r.text
     rows = []
-    for url in (req.get("urls") or [])[:40]:
-        if urlparse(url).scheme != "https" or urlparse(url).hostname not in PROBE_HOSTS:
-            rows.append(dict(url=url, status=None, body="host not allowed"))
+    for ent in (req.get("urls") or [])[:40]:
+        ent = ent if isinstance(ent, dict) else {"url": ent}
+        url, method = ent.get("url") or "", (ent.get("method") or "GET").upper()
+        if urlparse(url).scheme != "https" or urlparse(url).hostname not in PROBE_HOSTS or method not in ("GET", "POST"):
+            rows.append(dict(url=url, status=None, body="host or method not allowed"))
             continue
         try:
-            st, body = fetch(url)
+            st, body = fetch(url, method, ent.get("json")) if method == "POST" or ent.get("json") is not None else fetch(url)
         except Exception as e:  # noqa: BLE001 - recorded, next url runs
             st, body = None, repr(e)[:500]
-        rows.append(dict(url=url, status=st, body=(body or "")[:200_000]))
+        rows.append(dict(url=url, method=method, status=st, body=(body or "")[:PROBE_MAX_BODY]))
         sleep(PAUSE_S)
     return dict(files={"probe.json.gz": rows}, stats=dict(urls=len(rows), ok=sum(1 for r in rows if r["status"] == 200)))
 
