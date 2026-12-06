@@ -1,0 +1,8 @@
+[Unit]
+Description=Process pending cross-venue research requests every 15 minutes (app.xvenue_run).
+[Timer]
+OnBootSec=6min
+OnCalendar=*:07/15
+Unit=tau-xvenue.service
+[Install]
+WantedBy=timers.target
