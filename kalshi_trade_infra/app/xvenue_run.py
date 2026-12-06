@@ -16,8 +16,8 @@ never worked around):
            events dropped, one compact row per market (question, conditionId, token ids, outcomes, end date,
            volume, result prices) -> out/<id>/catalog.json.gz
 - trades   {"markets": [conditionId, ...], "start_ts": s, "end_ts": s, "base": optional data-api base}: the public
-           trade tape of each market (data-api trades, taker prints with timestamp, price, size, side, outcome)
-           -> out/<id>/<conditionId>.json.gz. v1 answered 410 "retired" in 12-2026; a 410 moves to the v2 base.
+           trade tape of each market (data-api v2 trades, cursor paged, prints with timestamp, price, size, side,
+           outcome, token) -> out/<id>/<conditionId>.json.gz. v1 was retired 2026-11-02.
 - probe    {"urls": [url, ...]}: raw GET of Polymarket pages (docs, API shapes), only on PROBE_HOSTS, the first
            200 kB of each answer with its status -> out/<id>/probe.json.gz. For learning an API change on the box,
            which can reach Polymarket when the sandbox cannot.
@@ -41,9 +41,10 @@ from data_pipeline import polymarket as pm
 BUCKET = os.getenv("DATALAKE_BUCKET", "kalshi-trade-datalake-568386354218-us-east-1")
 PREFIX = "research-watch/xvenue"
 DATA_API = os.getenv("TAU_POLYMARKET_DATA_API", "https://data-api.polymarket.com")
+DATA_API_V2 = os.getenv("TAU_POLYMARKET_DATA_API_V2", DATA_API + "/v2")
+PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com")
 PAUSE_S = 0.35
 PAGE = 500
-MAX_TRADE_OFFSET = 10_000          # data-api refuses deeper offsets; a busier market is cut and says so
 DEADLINE_S = float(os.getenv("TAU_XVENUE_DEADLINE_S", str(50 * 60)))
 SKIP_TAGS = {"sports", "crypto", "nba", "nfl", "nhl", "mlb", "soccer", "esports", "tennis", "bitcoin"}
 
@@ -117,21 +118,28 @@ def catalog(req: Dict, get_events: Callable = pm.gamma_events, sleep=time.sleep)
     return dict(files={"catalog.json.gz": rows}, stats=dict(calls=calls, cut_queries=deep, markets=len(rows)))
 
 
-# data-api has refused query shapes before; the first page tries these in order and the rest reuse the one that worked
-DATA_API_V2 = os.getenv("TAU_POLYMARKET_DATA_API_V2", DATA_API + "/v2")
-PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com")
-TRADE_PARAM_SETS = ({"limit": PAGE, "takerOnly": "true"}, {"limit": 100, "takerOnly": "true"}, {"limit": 100})
+# Data API v1 retired 2026-11-02 (410). v2: GET /v2/trades?condition=<cid>&limit=n[&cursor=...], answer
+# {"data": [...snake_case...], "pagination": {"next_cursor": ...}}; "market" and "offset" are refused (400).
+TRADE_PARAM_SETS = ({"limit": PAGE, "takerOnly": "true"}, {"limit": PAGE}, {"limit": 100})
+MAX_TRADE_PAGES = int(os.getenv("TAU_XVENUE_MAX_TRADE_PAGES", "200"))
 
 
-def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep, base: str = DATA_API) -> Dict:
+def _row(t: Dict) -> Dict:
+    oi = t.get("outcome_index", t.get("outcomeIndex"))
+    return dict(ts=int(t.get("timestamp") or 0), price=pm._f(t.get("price")), size=pm._f(t.get("size")), side=t.get("side"),
+                outcome=t.get("outcome"), oi=oi if oi in (0, 1) else None, asset=t.get("token_id") or t.get("asset"))
+
+
+def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep, base: str = DATA_API_V2) -> Dict:
+    """Newest first, cursor paging until the page reaches start_ts or the cursor ends."""
     out: List[Dict] = []
-    offset, cut, shape = 0, False, None
+    shape, cursor, pages, cut = None, None, 0, False
     while True:
         if shape is None:
             last = None
             for cand in TRADE_PARAM_SETS:
                 try:
-                    res = get(f"{base}/trades", params=dict(cand, market=condition_id, offset=0))
+                    res = get(f"{base}/trades", params=dict(cand, condition=condition_id))
                     shape = cand
                     break
                 except pm.HttpError as e:
@@ -142,40 +150,34 @@ def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sle
             if shape is None:
                 raise last
         else:
-            res = get(f"{base}/trades", params=dict(shape, market=condition_id, offset=offset))
-        batch = res if isinstance(res, list) else (res or {}).get("data") or (res or {}).get("trades") or []
+            res = get(f"{base}/trades", params=dict(shape, condition=condition_id, cursor=cursor))
+        pages += 1
+        batch = res if isinstance(res, list) else ((res or {}).get("data") or [])
         for t in batch:
-            ts = int(t.get("timestamp") or 0)
-            if start_ts <= ts <= end_ts:
-                out.append(dict(ts=ts, price=pm._f(t.get("price")), size=pm._f(t.get("size")), side=t.get("side"),
-                                outcome=t.get("outcome"), oi=t.get("outcomeIndex"), asset=t.get("asset")))
+            r = _row(t)
+            if start_ts <= r["ts"] <= end_ts:
+                out.append(r)
         sleep(PAUSE_S)
+        cursor = ((res or {}).get("pagination") or {}).get("next_cursor") if isinstance(res, dict) else None
         oldest = min((int(t.get("timestamp") or 0) for t in batch), default=0)
-        if len(batch) < shape["limit"] or oldest < start_ts:
+        if not batch or not cursor or oldest < start_ts:
             break
-        offset += shape["limit"]
-        if offset >= MAX_TRADE_OFFSET:
+        if pages >= MAX_TRADE_PAGES:
             cut = True
             break
-    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut, params=shape, base=base)
+    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut, params=shape, pages=pages)
 
 
 def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline: Optional[float] = None) -> Dict:
     get = get or (lambda url, params: pm._request("GET", url, params=params))
     files, stats = {}, dict(markets=0, trades=0, cut=0, errors=0, unfinished=0, error_samples=[])
-    base = req.get("base") or DATA_API
+    base = req.get("base") or DATA_API_V2
     for cid in req.get("markets") or []:
         if deadline is not None and time.time() > deadline:
             stats["unfinished"] += 1
             continue
         try:
-            try:
-                r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep, base)
-            except pm.HttpError as e:
-                if e.status != 410 or base == DATA_API_V2:
-                    raise
-                base = DATA_API_V2          # v1 retired: this and every later market use v2
-                r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep, base)
+            r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep, base)
         except pm.HttpError as e:
             if e.status in (401, 403):
                 raise
