@@ -5,7 +5,7 @@ After=network-online.target
 Type=oneshot
 WorkingDirectory=/opt/kalshi
 Nice=15
-MemoryMax=4G
+MemoryMax=6G
 TimeoutStartSec=4h
 Environment=TAU_TICK_CACHE=/opt/kalshi/ticks-cache
 ExecStartPre=/bin/bash -c 'find /opt/kalshi/ticks-cache -type f -mmin +360 -delete 2>/dev/null; true'

@@ -13,10 +13,14 @@ Runs every 5 min from tau-box-health.timer (as root). Per pass:
 - S3 readouts that must stay fresh (TAU_HEALTH_S3_MAX_AGE, per box defaults below);
 - research watch flags of severity high (features_stale etc.) are forwarded as problems.
 
-Paging (2026-12-05, Todd got repeated disk/collector alerts overnight): only NEW high problems page, and
-a key that paged in the last REALERT_S does not page again (flapping). Recoveries and warnings ride along
-in the next page and always show in the readout. A timer job's failure or OOM (research scans, the tape)
-is a warning: its timer retries it; it pages only once it has been failing for ESCALATE_S. A kernel OOM
+Paging (2026-12-05/06, Todd got repeated pages): only NEW high problems page, and a key that paged in the
+last REALERT_S does not page again (flapping). Recoveries never page (readout only); warnings ride along in
+a page. Timer jobs by kind:
+- money path (MONEY_TIMERS: the live pilots, the order guard, the live alerter): a failure pages at once;
+- data path (other kalshi-* timers: tick archiver, forecasts, odds): a warning that pages after ESCALATE_S
+  of failing run after run (the 10-25 features outage was one of these);
+- research and paper jobs (every other tau-* timer: scout, maker lab, desk, scans): a warning only, in the
+  readout; their own research reports show the gap. A kernel OOM
 line inside one unit's cgroup is a warning (the unit's own check covers it); a box-wide OOM pages. The
 disk alarm clears only DISK_CLEAR below its trigger, so a disk breathing around 85% pages once.
 
@@ -48,6 +52,8 @@ PREFIXES = ("kalshi-", "tau-", "recursive-")
 SUFFIXES = ("-recorder.service",)
 NEVER_HEAL = {"recursive-engine.service", "tau-mention-pilot.service", "tau-btc-maker-pilot.service",
               "tau-order-guard.service", "kalshi-live-engine.service"}
+MONEY_TIMERS = {"tau-mention-pilot.service", "tau-order-guard.service", "tau-btc-maker-pilot.service",
+                "kalshi-alerter.service", "tau-watchdog.service"}
 HEAL_COOLDOWN_S = float(os.getenv("TAU_HEALTH_HEAL_COOLDOWN_S", "1800"))
 MEM_WARN = float(os.getenv("TAU_HEALTH_MEM_WARN", "0.90"))   # peak or current over this share of MemoryMax
 DISK_WARN = float(os.getenv("TAU_HEALTH_DISK_WARN", "0.85"))
@@ -139,7 +145,8 @@ def unit_problems(u: Dict[str, str], peak: Optional[int], anon: Optional[int] = 
     name = u.get("Id", "?")
     out = []
     active, result = u.get("ActiveState", ""), u.get("Result", "success")
-    sev = "medium" if u.get("TriggeredBy") else "high"   # a timer job is retried by its timer: escalate() pages
+    # a timer job is retried by its timer: a warning (escalate() pages data-path ones); money path pages at once
+    sev = "medium" if u.get("TriggeredBy") and name not in MONEY_TIMERS else "high"
     if result == "oom-kill":
         out.append((name + "|oom", sev, "%s was OOM-killed (MemoryMax %s)" % (name, _mb(_int(u.get("MemoryMax"))))))
     elif active == "failed":
@@ -245,10 +252,12 @@ def heal_candidates(units: List[Dict[str, str]], state: Dict, now: float) -> Lis
 
 
 def escalate(problems: List[Tuple[str, str, str]], since: Dict[str, float], now: float) -> List[Tuple[str, str, str]]:
-    """A warning that has stayed a problem for ESCALATE_S (a timer job failing run after run) becomes high."""
+    """A data-path (kalshi-*) timer job failing run after run for ESCALATE_S becomes high. Research and paper
+    jobs (tau-*) stay warnings: their gaps show in their own reports and never page Todd."""
     out = []
     for k, sev, msg in problems:
-        if sev == "medium" and ("|oom" in k or "|failed" in k) and now - float(since.get(k, now)) >= ESCALATE_S:
+        if (sev == "medium" and ("|oom" in k or "|failed" in k) and k.startswith("kalshi-")
+                and now - float(since.get(k, now)) >= ESCALATE_S):
             sev, msg = "high", msg + " (still failing after %.0fh of retries)" % ((now - float(since[k])) / 3600)
         out.append((k, sev, msg))
     return out
@@ -417,14 +426,13 @@ def main() -> None:  # pragma: no cover - thin I/O shell; the decisions above ar
         new += [p for p in problems if p[1] == "high" and p[0] in prev and prev_sev.get(p[0]) != "high"]
     alerted = {k: float(v) for k, v in (state.get("alerted") or {}).items() if now - float(v) < REALERT_S}
     page = page_items(new, alerted, now)
-    pending = list(state.get("recovered") or []) + [prev.get(k, k) for k in gone]
+    # recoveries never page (Todd 12-06): kept in the readout for the last day
+    pending = [r for r in (state.get("recovered") or []) if isinstance(r, list) and now - float(r[0]) < 86400]
+    pending += [[now, prev.get(k, k)] for k in gone]
     msg = alert_text(box, new, [], healed, prev, page=page)
-    if msg and pending:
-        msg = (msg[0], msg[1] + "\n" + "\n".join("Recovered: %s" % m for m in pending[-20:]))
-        pending = []
     for k, _, _ in page:
         alerted[k] = now
-    state.update(since=since, severity={k: s for k, s, _ in problems}, alerted=alerted, recovered=pending[-20:])
+    state.update(since=since, severity={k: s for k, s, _ in problems}, alerted=alerted, recovered=pending[-50:])
     if msg:
         arn = os.getenv("SNS_TOPIC_ARN", "")
         print("[box-health] %s\n%s" % msg, flush=True)
@@ -443,7 +451,7 @@ def main() -> None:  # pragma: no cover - thin I/O shell; the decisions above ar
     report = dict(box=box, generated_at=_iso(now), units=len(shows),
                   disk=dict(total_g=round(du.total / 1e9, 1), used_g=round(du.used / 1e9, 1),
                             free_g=round(du.free / 1e9, 1), grown=grown, top=top),
-                  pending_recoveries=pending, alerted=alerted,
+                  recovered_last_day=[[_iso(t), m] for t, m in pending], alerted=alerted,
                   problems=[dict(key=k, severity=s, message=m) for k, s, m in problems],
                   healed_now=healed, healed_ever=state.get("healed") or {},
                   memory=[dict(unit=u.get("Id"), current=_int(u.get("MemoryCurrent")), cap=_int(u.get("MemoryMax")),
