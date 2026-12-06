@@ -2,17 +2,22 @@ from app import xvenue_run as xv
 
 
 def test_catalog_drops_sports_and_compacts():
+    from data_pipeline import polymarket as pm
     evs = [dict(slug="fed-dec", title="Fed decision", tags=[{"slug": "economy", "label": "Economy"}],
                 markets=[dict(question="Cut 25bp?", conditionId="0xa", clobTokenIds='["1","2"]', outcomes='["Yes","No"]',
                               outcomePrices='["0.7","0.3"]', endDate="2026-12-10T00:00:00Z", volumeNum=1000)]),
            dict(slug="nba-x", title="NBA", tags=[{"slug": "sports"}], markets=[dict(question="q", conditionId="0xb")])]
-    pages = []
+    calls = []
 
     def get(offset, **params):
-        pages.append(offset)
-        return evs if offset == 0 else []
-    r = xv.catalog(dict(closed=True, max_pages=3), get_events=get, sleep=lambda s: None)
-    assert r["stats"] == dict(pages=2, markets=1)
+        calls.append((params["tag_slug"], params["end_date_min"], offset))
+        if params["tag_slug"] == "politics":
+            raise pm.HttpError("u", 422, "offset too large")
+        return evs
+    r = xv.catalog(dict(closed=True, end_date_min="2026-12-01", end_date_max="2026-12-15", window_days=7,
+                        tags=["economy", "politics"]), get_events=get, sleep=lambda s: None)
+    assert r["stats"]["markets"] == 1 and r["stats"]["cut_queries"] == 2 and r["stats"]["calls"] == 2
+    assert {c[1] for c in calls} == {"2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z"}
     row = r["files"]["catalog.json.gz"][0]
     assert row["condition_id"] == "0xa" and row["tokens"] == ["1", "2"] and row["tags"] == ["economy"]
 
