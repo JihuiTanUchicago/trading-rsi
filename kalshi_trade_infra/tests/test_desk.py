@@ -94,6 +94,39 @@ def test_an_early_close_is_never_the_ex_ante_end():
     assert ds.ex_ante_end(dict(m, can_close_early=None)) == pytest.approx(T0 + 4 * 3600)
 
 
+def test_extra_table_has_market_age_and_session():
+    m = _m("A-1-X", "A-1", "no", close=T0 + 86400)
+    t = T0 - (T0 % 86400) + 6 * 3600 + 86400                                    # 06:00 UTC: US night
+    m["open_time"] = pd.Timestamp(t - 1800, unit="s", tz="UTC").isoformat()   # opened 30 min before the print
+    m["close_time"] = pd.Timestamp(t + 86400, unit="s", tz="UTC").isoformat()
+    rows = [["A-1-X", int(t * 1000), 0.07, 5, 1], ["A-1-X", int((t + 5) * 1000), 0.08, 1, 1]]
+    df = ds.add_state(ds.tape_frame(rows), {"A-1-X": "A-1"})
+    cells, _ = ds.cells_for_tape(df, {"A-1-X": m}, {}, dims=ds.EXTRA_DIMS)
+    r = cells.iloc[0]
+    assert (r.age, r.sess, r.n) == ("<1h", "night", 3)
+
+
+def test_bh_runs_over_both_tables_and_far_leads_park():
+    from app import desk_run as dr
+    rng = np.random.default_rng(3)
+    rows = (_synthetic_cells(60, 0.05, 0.02, T0, rng, series="REAL")
+            + _synthetic_cells(30, 0.05, 0.02, T0 + 100 * 3600, rng, series="REAL"))
+    R1 = ds.scan(pd.DataFrame(rows), holdout_from=T0 + 100 * 3600, flag=False)
+    assert "lead" not in R1
+    R = ds.flag_leads(pd.concat([R1, R1.assign(dims="side/band/age", cell="yes/05-10/<1h")], ignore_index=True))
+    assert R[R.dims == "side/band/age"].lead.any() and R[R.dims == "side/band"].lead.any()
+    assert len(R) == 2 * len(R1)   # one BH family over both tables
+    lead = dict(judge_at=60, h_events=14, frozen_ts=T0, dims="side/band/age")
+    assert dr.lead_table(lead) == "extra"
+    assert dr.judge_eta_days(lead, {"events": 0}, T0 + 86400) == pytest.approx(60.0)        # holdout rate 1/day
+    assert dr.judge_eta_days(lead, {"events": 0}, T0 + 8 * 86400) is None                   # a week, no events
+    base = dict(id="x", level="series", group="S", dims="side/band", cell="yes/05-10")
+    assert book.lead_row(base, {"eta_days": None})["action"] == "park"
+    assert book.lead_row(base, {"eta_days": 200})["action"] == "park"
+    assert book.lead_row(base, {"eta_days": 30})["action"] == "keep"
+    assert book.lead_row(base, {"eta_days": None, "verdict": "fail"})["action"] == "stop"
+
+
 def test_unsettled_markets_are_held_back():
     rows = [["B-1-X", int(T0 * 1000), 0.5, 1.0, 0]]
     m = _m("B-1-X", "B-1", "", close=T0 + 100)

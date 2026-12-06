@@ -75,6 +75,13 @@ TRIG_HI, TRIG_LO = 0.90, 0.70
 SMALL = 10
 
 CELL_DIMS = ["side", "band", "ttc", "live", "move", "size"]
+# Second cell table (2026-12-06): market age and trading session, two retail-flow mechanisms the first
+# table cannot see. Fresh markets are priced by a few early traders before makers arrive; US-night
+# hours have thin books while retail flow keeps coming. Kept apart so neither table explodes in size.
+AGE = [-1e12, 1.0, 6.0, 24.0, 72.0, 1e12]
+AGE_LABELS = ["<1h", "1-6h", "6-24h", "1-3d", "3d+"]
+NIGHT_UTC = (5, 13)   # 00:00-08:00 ET (EST): US-night session
+EXTRA_DIMS = ["side", "band", "age", "sess"]
 # Views tested by the scan: grouping level x the cell dimensions kept. Fixed in advance; every view
 # counts toward the BH correction.
 VIEWS: List[Tuple[str, Tuple[str, ...]]] = [
@@ -88,6 +95,11 @@ VIEWS: List[Tuple[str, Tuple[str, ...]]] = [
         ("side", "band", "size"),
         ("side", "band", "ttc", "live"),
     )
+]
+VIEWS_EXTRA: List[Tuple[str, Tuple[str, ...]]] = [
+    (g, dims)
+    for g in ("category", "series")
+    for dims in (("side", "band", "age"), ("side", "band", "sess"), ("side", "band", "age", "sess"))
 ]
 MIN_EV_DISC = 30
 MIN_EV_HOLD = 15
@@ -224,9 +236,12 @@ def level_cleared(df: pd.DataFrame, window: float = FILL_W) -> np.ndarray:
     return out
 
 
-def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict[str, str]) -> Tuple[pd.DataFrame, List[str]]:
-    """Per (event, cell) sums for prints whose market has settled. Returns (cells, unsettled tickers)."""
+def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict[str, str],
+                   dims: Sequence[str] = CELL_DIMS) -> Tuple[pd.DataFrame, List[str]]:
+    """Per (event, cell) sums for prints whose market has settled, cells keyed by `dims` (CELL_DIMS or
+    EXTRA_DIMS). Returns (cells, unsettled tickers)."""
     y = {tk: result_value(m) for tk, m in markets.items()}
+    opened = {tk: _ts(m.get("open_time")) for tk, m in markets.items()}
     close = {tk: _ts(m.get("close_time")) for tk, m in markets.items()}
     anchor = {tk: ex_ante_end(m) for tk, m in markets.items()}
     df = df.copy()
@@ -243,6 +258,7 @@ def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict
     unsettled = sorted(set(df.ticker[np.isnan(df.y.values)].astype(str)))
     df["close"] = per_ticker(close)
     df["anchor"] = per_ticker(anchor)
+    df["opened"] = per_ticker(opened)
     df = df[~np.isnan(df.y.values) & ~np.isnan(df.close.values) & (df.t.values <= df.close.values)]
     if df.empty:
         return pd.DataFrame(), unsettled
@@ -259,6 +275,10 @@ def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict
     df["band"] = pd.cut(tcost, BANDS, labels=BAND_LABELS, right=False)
     df["ttc"] = pd.cut((anc - df.t.values) / 3600.0, TTC, labels=TTC_LABELS, right=False)
     df["size"] = _cat((c > SMALL).astype(int), ["small", "large"])
+    age_h = (df.t.values - df.opened.values) / 3600.0
+    df["age"] = pd.cut(np.where(np.isnan(age_h), 1e9, age_h), AGE, labels=AGE_LABELS, right=False)
+    hour = ((df.t.values // 3600) % 24).astype(int)
+    df["sess"] = _cat(((hour >= NIGHT_UTC[0]) & (hour < NIGHT_UTC[1])).astype(int), ["day", "night"])
     # back-of-queue, size-capped fills: one QTY order per market x taker side x band x ttc, filled by
     # the first QTY contracts of cleared levels in time order (df is sorted by ticker, then time)
     clr = level_cleared(df)
@@ -278,7 +298,7 @@ def cells_for_tape(df: pd.DataFrame, markets: Dict[str, Dict], category_of: Dict
     df["gv"] = (tcost - tpay) * c
     df["k"] = 1
     df["t0"] = df.t
-    keys = ["category", "series", "event"] + CELL_DIMS
+    keys = ["category", "series", "event"] + list(dims)
     out = df.groupby(keys, observed=True, sort=False).agg(
         n=("n", "sum"), g=("g", "sum"), fee=("fee", "sum"), mk=("mk", "sum"), mw=("mw", "sum"), mp=("mp", "sum"),
         mp2=("mp2", "sum"), nv=("nv", "sum"), gv=("gv", "sum"), k=("k", "sum"), t0=("t0", "min")
@@ -343,7 +363,8 @@ def judge_events(events, t):
     return np.clip(np.nan_to_num(n, nan=MAX_JUDGE_EVENTS), FORWARD_JUDGE_EVENTS, MAX_JUDGE_EVENTS).astype(int)
 
 
-def scan(cells: pd.DataFrame, holdout_from: float, improve_c: float = IMPROVE_C) -> pd.DataFrame:
+def scan(cells: pd.DataFrame, holdout_from: float, improve_c: float = IMPROVE_C,
+         views: Sequence[Tuple[str, Tuple[str, ...]]] = VIEWS, flag: bool = True) -> pd.DataFrame:
     """Every view x group x cell with discovery and holdout stats, BH q values, and the lead flag."""
     cells = cells.copy()
     cells["net"] = cells.g - cells.fee - improve_c * cells.n
@@ -351,7 +372,7 @@ def scan(cells: pd.DataFrame, holdout_from: float, improve_c: float = IMPROVE_C)
     first = cells.groupby("event", observed=True).t0.min()
     cells["hold"] = cells.event.map(first).astype(float).values >= holdout_from
     out = []
-    for level, dims in VIEWS:
+    for level, dims in views:
         keys = [level] + list(dims)
         ev = cells.groupby(keys + ["hold", "event"], observed=True).agg(
             n=("n", "sum"), net=("net", "sum"), g=("g", "sum"), mk=("mk", "sum"), mw=("mw", "sum"),
@@ -385,6 +406,14 @@ def scan(cells: pd.DataFrame, holdout_from: float, improve_c: float = IMPROVE_C)
         return pd.DataFrame()
     R = pd.concat(out, ignore_index=True)
     R["id"] = [spec_id(a, b, c.split("/"), e.split("/")) for a, b, c, e in zip(R.level, R.group, R.dims, R.cell)]
+    return flag_leads(R) if flag else R
+
+
+def flag_leads(R: pd.DataFrame) -> pd.DataFrame:
+    """BH q over EVERY tested cell in R (pass all tables' boards at once) and the lead flag."""
+    if R.empty:
+        return R
+    R = R.copy()
     R["p"] = [_norm_sf(t) for t in R.d_t.fillna(0)]
     R = R.sort_values("p").reset_index(drop=True)
     m = len(R)

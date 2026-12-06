@@ -1,5 +1,21 @@
 # PLAN
 
+## Desk 2026-12-06: age/session scan, lead parking, three families closed
+Todd 12-06 05:23Z: "Why u stopped pushing and researching//trading?" The desk had been idle since 12-04 (my miss), so work resumed.
+- The v2 leads frozen 12-05/06 were audited:
+  - 5 of 7 are one correlated event, the Nov 3 US midterms (KXHOUSERACE, GOVPARTY*, KXMIDTERMMOV). They cannot be forward-tested before the next election, so they park.
+  - Financials (one-off brand-rank markets) and Politics (KXTRUMPAPPROVE and others) stay frozen, at t 2.9-3.2.
+- Closed:
+  - Copying the last taker loses 1-5c in every category.
+  - Polymarket as fair value for NBA/NHL/NFL games fails: Kalshi leads (Brier .217 vs .224) and trading toward Polymarket loses 2-5c (259 games).
+  - Market age and the US-night session give 0 leads on 10 local days.
+- Code:
+  - `desk_scan.EXTRA_DIMS`: a second cell table of side x band x market age x session (`desk/cells_extra_v2/`).
+  - One BH family runs over both tables (`flag_leads`).
+  - `desk_run.judge_eta_days` uses the forward rate after a week, else the holdout rate.
+  - `lead_row` parks a lead whose one look is more than 120 days away, or that got no forward events after a week.
+- Mention supply: no live mention events from 12-04, because earnings season is over and no Trump mention series has traded since early November. Expect sparse events until mid-January.
+
 ## Desk self-review: charter, scanner v2 in the unit we trade, look-ahead fixed (2026-12-04)
 Todd 2026-12-04 03:08Z asked for a self-review of the methodology. Full write-up and rules: `DESK_CHARTER.md`.
 - Two bugs in the desk's own scanner made all 24 v1 leads: all-volume weighting and the #839 look-ahead
