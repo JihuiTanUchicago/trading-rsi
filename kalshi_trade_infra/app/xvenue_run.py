@@ -11,7 +11,8 @@ request files, so a new pull needs no deploy:
 
 Modes (every call is an unauthenticated GET; if Polymarket ever asks for a key the request fails, it is
 never worked around):
-- catalog  {"closed": bool, "end_date_min": "YYYY-MM-DD", "max_pages": n}: Gamma /events, sports and crypto
+- catalog  {"closed": bool, "end_date_min"/"end_date_max": "YYYY-MM-DD", "tags": [...], "window_days": n}: Gamma /events by
+           tag and end-date window (Gamma refuses offsets past ~1000), sports and crypto
            events dropped, one compact row per market (question, conditionId, token ids, outcomes, end date,
            volume, result prices) -> out/<id>/catalog.json.gz
 - trades   {"markets": [conditionId, ...], "start_ts": s, "end_ts": s}: the public trade tape of each market
@@ -20,7 +21,7 @@ never worked around):
 Timer tau-xvenue every 15 min; a run handles pending requests oldest first within DEADLINE_S.
 
     python -m app.xvenue_run                 # process pending requests
-    python -m app.xvenue_run --no-s3 --mode catalog --closed --max-pages 1    # smoke test, prints counts
+    python -m app.xvenue_run --no-s3 --mode catalog --closed    # smoke test: one week of politics, prints counts
 """
 from __future__ import annotations
 
@@ -64,22 +65,52 @@ def compact_event(ev: Dict) -> List[Dict]:
     return rows
 
 
+DEFAULT_TAGS = ["politics", "elections", "world", "geopolitics", "economy", "finance", "culture", "tech", "science"]
+MAX_OFFSET = 1000          # Gamma answers 422 "offset too large" past this; windows keep every query shallow
+
+
+def _day(s: str):
+    from datetime import datetime
+    return datetime.strptime(s, "%Y-%m-%d")
+
+
 def catalog(req: Dict, get_events: Callable = pm.gamma_events, sleep=time.sleep) -> Dict:
-    rows: List[Dict] = []
-    pages = 0
-    params = {"limit": PAGE, "closed": "true" if req.get("closed") else "false", "order": "id", "ascending": "false"}
-    if req.get("end_date_min"):
-        params["end_date_min"] = req["end_date_min"]
-    for page in range(int(req.get("max_pages") or 40)):
-        evs = get_events(offset=page * PAGE, **params)
-        pages += 1
-        if not evs:
-            break
-        for ev in evs:
-            if not (_tags(ev) & SKIP_TAGS):
-                rows.extend(compact_event(ev))
-        sleep(PAUSE_S)
-    return dict(files={"catalog.json.gz": rows}, stats=dict(pages=pages, markets=len(rows)))
+    """Gamma events by tag and end-date window (each query stays under Gamma's offset cap), sports and
+    crypto dropped, deduplicated by conditionId. A query that still runs too deep keeps what it got."""
+    from datetime import timedelta
+    seen: Dict[str, Dict] = {}
+    calls, deep = 0, 0
+    lo = _day(req.get("end_date_min") or time.strftime("%Y-%m-%d"))
+    hi = _day(req.get("end_date_max")) if req.get("end_date_max") else lo + timedelta(days=int(req.get("horizon_days") or 400))
+    step = timedelta(days=int(req.get("window_days") or 7))
+    for tag in req.get("tags") or DEFAULT_TAGS:
+        w = lo
+        while w < hi:
+            params = {"limit": PAGE, "closed": "true" if req.get("closed") else "false", "tag_slug": tag,
+                      "end_date_min": w.strftime("%Y-%m-%dT00:00:00Z"), "end_date_max": (w + step).strftime("%Y-%m-%dT00:00:00Z")}
+            offset = 0
+            while True:
+                try:
+                    evs = get_events(offset=offset, **params)
+                except pm.HttpError as e:
+                    if e.status in (401, 403):
+                        raise
+                    deep += 1
+                    break
+                calls += 1
+                for ev in evs:
+                    if not (_tags(ev) & SKIP_TAGS):
+                        for r in compact_event(ev):
+                            if r["condition_id"]:
+                                seen.setdefault(r["condition_id"], r)
+                sleep(PAUSE_S)
+                offset += PAGE
+                if len(evs) < PAGE or offset >= MAX_OFFSET:
+                    deep += int(len(evs) >= PAGE)
+                    break
+            w += step
+    rows = list(seen.values())
+    return dict(files={"catalog.json.gz": rows}, stats=dict(calls=calls, cut_queries=deep, markets=len(rows)))
 
 
 def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep) -> Dict:
@@ -176,11 +207,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-s3", action="store_true")
     ap.add_argument("--mode", default="catalog")
     ap.add_argument("--closed", action="store_true")
-    ap.add_argument("--max-pages", type=int, default=1)
     a = ap.parse_args(argv)
     log = lambda *x: print(time.strftime("%H:%M:%S"), "[xvenue]", *x, flush=True)  # noqa: E731
     if a.no_s3:
-        res = catalog(dict(closed=a.closed, max_pages=a.max_pages))
+        res = catalog(dict(closed=a.closed, tags=["politics"], window_days=7, horizon_days=7))
         log(res["stats"])
         return 0
     import boto3
