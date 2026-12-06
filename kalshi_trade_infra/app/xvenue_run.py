@@ -15,8 +15,12 @@ never worked around):
            tag and end-date window (Gamma refuses offsets past ~1000), sports and crypto
            events dropped, one compact row per market (question, conditionId, token ids, outcomes, end date,
            volume, result prices) -> out/<id>/catalog.json.gz
-- trades   {"markets": [conditionId, ...], "start_ts": s, "end_ts": s}: the public trade tape of each market
-           (data-api /trades, taker prints with timestamp, price, size, side, outcome) -> out/<id>/<conditionId>.json.gz
+- trades   {"markets": [conditionId, ...], "start_ts": s, "end_ts": s, "base": optional data-api base}: the public
+           trade tape of each market (data-api trades, taker prints with timestamp, price, size, side, outcome)
+           -> out/<id>/<conditionId>.json.gz. v1 answered 410 "retired" in 12-2026; a 410 moves to the v2 base.
+- probe    {"urls": [url, ...]}: raw GET of Polymarket pages (docs, API shapes), only on PROBE_HOSTS, the first
+           200 kB of each answer with its status -> out/<id>/probe.json.gz. For learning an API change on the box,
+           which can reach Polymarket when the sandbox cannot.
 
 Timer tau-xvenue every 15 min; a run handles pending requests oldest first within DEADLINE_S.
 
@@ -114,10 +118,12 @@ def catalog(req: Dict, get_events: Callable = pm.gamma_events, sleep=time.sleep)
 
 
 # data-api has refused query shapes before; the first page tries these in order and the rest reuse the one that worked
+DATA_API_V2 = os.getenv("TAU_POLYMARKET_DATA_API_V2", DATA_API + "/v2")
+PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com")
 TRADE_PARAM_SETS = ({"limit": PAGE, "takerOnly": "true"}, {"limit": 100, "takerOnly": "true"}, {"limit": 100})
 
 
-def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep) -> Dict:
+def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep, base: str = DATA_API) -> Dict:
     out: List[Dict] = []
     offset, cut, shape = 0, False, None
     while True:
@@ -125,7 +131,7 @@ def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sle
             last = None
             for cand in TRADE_PARAM_SETS:
                 try:
-                    res = get(f"{DATA_API}/trades", params=dict(cand, market=condition_id, offset=0))
+                    res = get(f"{base}/trades", params=dict(cand, market=condition_id, offset=0))
                     shape = cand
                     break
                 except pm.HttpError as e:
@@ -136,8 +142,8 @@ def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sle
             if shape is None:
                 raise last
         else:
-            res = get(f"{DATA_API}/trades", params=dict(shape, market=condition_id, offset=offset))
-        batch = res if isinstance(res, list) else (res or {}).get("data") or []
+            res = get(f"{base}/trades", params=dict(shape, market=condition_id, offset=offset))
+        batch = res if isinstance(res, list) else (res or {}).get("data") or (res or {}).get("trades") or []
         for t in batch:
             ts = int(t.get("timestamp") or 0)
             if start_ts <= ts <= end_ts:
@@ -151,18 +157,25 @@ def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sle
         if offset >= MAX_TRADE_OFFSET:
             cut = True
             break
-    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut, params=shape)
+    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut, params=shape, base=base)
 
 
 def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline: Optional[float] = None) -> Dict:
     get = get or (lambda url, params: pm._request("GET", url, params=params))
     files, stats = {}, dict(markets=0, trades=0, cut=0, errors=0, unfinished=0, error_samples=[])
+    base = req.get("base") or DATA_API
     for cid in req.get("markets") or []:
         if deadline is not None and time.time() > deadline:
             stats["unfinished"] += 1
             continue
         try:
-            r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep)
+            try:
+                r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep, base)
+            except pm.HttpError as e:
+                if e.status != 410 or base == DATA_API_V2:
+                    raise
+                base = DATA_API_V2          # v1 retired: this and every later market use v2
+                r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep, base)
         except pm.HttpError as e:
             if e.status in (401, 403):
                 raise
@@ -180,6 +193,29 @@ def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline
         stats["trades"] += len(r["trades"])
         stats["cut"] += int(r["cut"])
     return dict(files=files, stats=stats)
+
+
+def probe(req: Dict, fetch: Optional[Callable] = None, sleep=time.sleep) -> Dict:
+    """Raw keyless GETs of Polymarket pages, for learning an API change from the box."""
+    from urllib.parse import urlparse
+    if fetch is None:
+        import requests
+
+        def fetch(url):
+            r = requests.get(url, timeout=20, headers={"User-Agent": "research-client"})
+            return r.status_code, r.text
+    rows = []
+    for url in (req.get("urls") or [])[:40]:
+        if urlparse(url).scheme != "https" or urlparse(url).hostname not in PROBE_HOSTS:
+            rows.append(dict(url=url, status=None, body="host not allowed"))
+            continue
+        try:
+            st, body = fetch(url)
+        except Exception as e:  # noqa: BLE001 - recorded, next url runs
+            st, body = None, repr(e)[:500]
+        rows.append(dict(url=url, status=st, body=(body or "")[:200_000]))
+        sleep(PAUSE_S)
+    return dict(files={"probe.json.gz": rows}, stats=dict(urls=len(rows), ok=sum(1 for r in rows if r["status"] == 200)))
 
 
 def process(s3, log=print, deadline_s: float = DEADLINE_S) -> List[str]:
@@ -204,6 +240,8 @@ def process(s3, log=print, deadline_s: float = DEADLINE_S) -> List[str]:
         try:
             if req.get("mode") == "catalog":
                 res = catalog(req)
+            elif req.get("mode") == "probe":
+                res = probe(req)
             elif req.get("mode") == "trades":
                 res = trades(req, deadline=t0 + deadline_s)
             else:

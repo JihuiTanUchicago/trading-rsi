@@ -84,3 +84,24 @@ def test_trades_falls_back_to_a_query_shape_that_works_and_keeps_error_samples()
     assert r["stats"]["markets"] == 1 and r["stats"]["errors"] == 1 and r["stats"]["trades"] == 1
     assert r["files"]["0xa.json.gz"]["params"] == {"limit": 100}
     assert "bad market" in r["stats"]["error_samples"][0]
+
+
+def test_trades_moves_to_v2_after_a_410():
+    from data_pipeline import polymarket as pm
+    urls = []
+
+    def get(url, params):
+        urls.append(url)
+        if not url.startswith(xv.DATA_API_V2):
+            raise pm.HttpError(url, 410, "Data API v1 has been retired")
+        return {"data": [dict(timestamp=150, price="0.5", size="1", side="BUY", outcome="Yes", outcomeIndex=0)]}
+    r = xv.trades(dict(markets=["0xa", "0xb"], start_ts=100, end_ts=200), get=get, sleep=lambda s: None)
+    assert r["stats"]["markets"] == 2 and r["stats"]["errors"] == 0 and r["stats"]["trades"] == 2
+    assert sum(1 for u in urls if not u.startswith(xv.DATA_API_V2)) == 3      # 3 shapes on v1 once, then v2 only
+
+
+def test_probe_only_fetches_polymarket_hosts():
+    got = []
+    r = xv.probe(dict(urls=["https://docs.polymarket.com/x", "https://evil.example.com/y", "http://docs.polymarket.com/z"]),
+                 fetch=lambda u: (got.append(u), (200, "ok"))[1], sleep=lambda s: None)
+    assert got == ["https://docs.polymarket.com/x"] and r["stats"] == {"urls": 3, "ok": 1}
