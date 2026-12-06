@@ -22,17 +22,21 @@ def test_catalog_drops_sports_and_compacts():
     assert row["condition_id"] == "0xa" and row["tokens"] == ["1", "2"] and row["tags"] == ["economy"]
 
 
-def test_trades_window_and_paging():
+def test_trades_window_and_cursor_paging():
     calls = []
 
     def get(url, params):
-        calls.append(params["offset"])
-        if params["offset"] == 0:
-            return [dict(timestamp=1000 + i, price="0.5", size="10", side="BUY", outcome="Yes", outcomeIndex=0) for i in range(500)]
-        return [dict(timestamp=50, price="0.4", size="1", side="SELL", outcome="No", outcomeIndex=1)]
+        calls.append(params.get("cursor"))
+        assert url.endswith("/v2/trades") and params["condition"] == "0xa" and "offset" not in params and "market" not in params
+        if params.get("cursor") is None:
+            return {"data": [dict(timestamp=1000 + i, price=0.5, size=10, side="BUY", outcome="Yes", outcome_index=0, token_id="t1")
+                             for i in range(500)], "pagination": {"next_cursor": "c2"}}
+        return {"data": [dict(timestamp=50, price=0.4, size=1, side="SELL", outcome="No", outcome_index=999)],
+                "pagination": {"next_cursor": "c3"}}
     r = xv.trades(dict(markets=["0xa"], start_ts=100, end_ts=1200), get=get, sleep=lambda s: None)
     t = r["files"]["0xa.json.gz"]["trades"]
-    assert calls == [0, 500] and len(t) == 201 and t[0]["ts"] == 1000 and r["stats"]["trades"] == 201
+    assert calls == [None, "c2"] and len(t) == 201 and t[0]["ts"] == 1000 and t[0]["asset"] == "t1" and t[0]["oi"] == 0
+    assert r["stats"]["trades"] == 201
 
 
 def test_process_records_failure_and_continues(monkeypatch):
@@ -71,33 +75,18 @@ def test_process_records_failure_and_continues(monkeypatch):
 
 def test_trades_falls_back_to_a_query_shape_that_works_and_keeps_error_samples():
     from data_pipeline import polymarket as pm
-    seen = []
 
     def get(url, params):
-        seen.append(dict(params))
-        if params["market"] == "0xbad":
+        if params["condition"] == "0xbad":
             raise pm.HttpError(url, 400, "bad market")
         if params.get("takerOnly"):
             raise pm.HttpError(url, 400, "takerOnly not allowed")
-        return [dict(timestamp=150, price="0.5", size="1", side="BUY", outcome="Yes", outcomeIndex=0)]
+        return {"data": [dict(timestamp=150, price=0.5, size=1, side="BUY", outcome="Yes", outcome_index=999)],
+                "pagination": {"next_cursor": None}}
     r = xv.trades(dict(markets=["0xa", "0xbad"], start_ts=100, end_ts=200), get=get, sleep=lambda s: None)
     assert r["stats"]["markets"] == 1 and r["stats"]["errors"] == 1 and r["stats"]["trades"] == 1
-    assert r["files"]["0xa.json.gz"]["params"] == {"limit": 100}
+    assert r["files"]["0xa.json.gz"]["params"] == {"limit": 500} and r["files"]["0xa.json.gz"]["trades"][0]["oi"] is None
     assert "bad market" in r["stats"]["error_samples"][0]
-
-
-def test_trades_moves_to_v2_after_a_410():
-    from data_pipeline import polymarket as pm
-    urls = []
-
-    def get(url, params):
-        urls.append(url)
-        if not url.startswith(xv.DATA_API_V2):
-            raise pm.HttpError(url, 410, "Data API v1 has been retired")
-        return {"data": [dict(timestamp=150, price="0.5", size="1", side="BUY", outcome="Yes", outcomeIndex=0)]}
-    r = xv.trades(dict(markets=["0xa", "0xb"], start_ts=100, end_ts=200), get=get, sleep=lambda s: None)
-    assert r["stats"]["markets"] == 2 and r["stats"]["errors"] == 0 and r["stats"]["trades"] == 2
-    assert sum(1 for u in urls if not u.startswith(xv.DATA_API_V2)) == 3      # 3 shapes on v1 once, then v2 only
 
 
 def test_probe_only_fetches_polymarket_hosts():
