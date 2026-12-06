@@ -113,11 +113,30 @@ def catalog(req: Dict, get_events: Callable = pm.gamma_events, sleep=time.sleep)
     return dict(files={"catalog.json.gz": rows}, stats=dict(calls=calls, cut_queries=deep, markets=len(rows)))
 
 
+# data-api has refused query shapes before; the first page tries these in order and the rest reuse the one that worked
+TRADE_PARAM_SETS = ({"limit": PAGE, "takerOnly": "true"}, {"limit": 100, "takerOnly": "true"}, {"limit": 100})
+
+
 def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sleep=time.sleep) -> Dict:
     out: List[Dict] = []
-    offset, cut = 0, False
+    offset, cut, shape = 0, False, None
     while True:
-        res = get(f"{DATA_API}/trades", params={"market": condition_id, "limit": PAGE, "offset": offset, "takerOnly": "true"})
+        if shape is None:
+            last = None
+            for cand in TRADE_PARAM_SETS:
+                try:
+                    res = get(f"{DATA_API}/trades", params=dict(cand, market=condition_id, offset=0))
+                    shape = cand
+                    break
+                except pm.HttpError as e:
+                    if e.status in (401, 403):
+                        raise
+                    last = e
+                    sleep(PAUSE_S)
+            if shape is None:
+                raise last
+        else:
+            res = get(f"{DATA_API}/trades", params=dict(shape, market=condition_id, offset=offset))
         batch = res if isinstance(res, list) else (res or {}).get("data") or []
         for t in batch:
             ts = int(t.get("timestamp") or 0)
@@ -126,18 +145,18 @@ def trades_for(condition_id: str, start_ts: int, end_ts: int, get: Callable, sle
                                 outcome=t.get("outcome"), oi=t.get("outcomeIndex"), asset=t.get("asset")))
         sleep(PAUSE_S)
         oldest = min((int(t.get("timestamp") or 0) for t in batch), default=0)
-        if len(batch) < PAGE or oldest < start_ts:
+        if len(batch) < shape["limit"] or oldest < start_ts:
             break
-        offset += PAGE
+        offset += shape["limit"]
         if offset >= MAX_TRADE_OFFSET:
             cut = True
             break
-    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut)
+    return dict(trades=sorted(out, key=lambda r: r["ts"]), cut=cut, params=shape)
 
 
 def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline: Optional[float] = None) -> Dict:
     get = get or (lambda url, params: pm._request("GET", url, params=params))
-    files, stats = {}, dict(markets=0, trades=0, cut=0, errors=0, unfinished=0)
+    files, stats = {}, dict(markets=0, trades=0, cut=0, errors=0, unfinished=0, error_samples=[])
     for cid in req.get("markets") or []:
         if deadline is not None and time.time() > deadline:
             stats["unfinished"] += 1
@@ -145,9 +164,16 @@ def trades(req: Dict, get: Optional[Callable] = None, sleep=time.sleep, deadline
         try:
             r = trades_for(cid, int(req.get("start_ts") or 0), int(req.get("end_ts") or 2 ** 31), get, sleep)
         except pm.HttpError as e:
-            stats["errors"] += 1
             if e.status in (401, 403):
                 raise
+            stats["errors"] += 1
+            if len(stats["error_samples"]) < 5:
+                stats["error_samples"].append(str(e)[:300])
+            continue
+        except Exception as e:  # noqa: BLE001 - one bad market must not sink the request; the reason is kept
+            stats["errors"] += 1
+            if len(stats["error_samples"]) < 5:
+                stats["error_samples"].append(repr(e)[:300])
             continue
         files["%s.json.gz" % cid] = r
         stats["markets"] += 1

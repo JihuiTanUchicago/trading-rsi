@@ -67,3 +67,20 @@ def test_process_records_failure_and_continues(monkeypatch):
     assert done == ["b"]
     assert _json.loads(store["research-watch/xvenue/status/a.json"])["state"] == "failed"
     assert "research-watch/xvenue/done/a.json" not in store and "research-watch/xvenue/done/b.json" in store
+
+
+def test_trades_falls_back_to_a_query_shape_that_works_and_keeps_error_samples():
+    from data_pipeline import polymarket as pm
+    seen = []
+
+    def get(url, params):
+        seen.append(dict(params))
+        if params["market"] == "0xbad":
+            raise pm.HttpError(url, 400, "bad market")
+        if params.get("takerOnly"):
+            raise pm.HttpError(url, 400, "takerOnly not allowed")
+        return [dict(timestamp=150, price="0.5", size="1", side="BUY", outcome="Yes", outcomeIndex=0)]
+    r = xv.trades(dict(markets=["0xa", "0xbad"], start_ts=100, end_ts=200), get=get, sleep=lambda s: None)
+    assert r["stats"]["markets"] == 1 and r["stats"]["errors"] == 1 and r["stats"]["trades"] == 1
+    assert r["files"]["0xa.json.gz"]["params"] == {"limit": 100}
+    assert "bad market" in r["stats"]["error_samples"][0]
