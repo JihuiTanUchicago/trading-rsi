@@ -1,0 +1,11 @@
+[Unit]
+Description=Settle-source watcher (app.settle_watch_run): timed snapshots of public pages Kalshi markets settle on (Vercel AI gateway, OpenRouter rankings, Rotten Tomatoes, Truth Social, YouTube charts), no login, to S3 research-watch/settle-watch/. Research only, never places an order. Runs on the WEB box; each run lasts at most 4h.
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=/opt/kalshi
+Nice=10
+MemoryMax=384M
+TimeoutStopSec=60
+KillSignal=SIGTERM
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.settle_watch_run >> /opt/kalshi/logs/settle_watch.log 2>&1'

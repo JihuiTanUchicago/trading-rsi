@@ -94,3 +94,14 @@ def test_probe_only_fetches_polymarket_hosts():
     r = xv.probe(dict(urls=["https://docs.polymarket.com/x", "https://evil.example.com/y", "http://docs.polymarket.com/z"]),
                  fetch=lambda u: (got.append(u), (200, "ok"))[1], sleep=lambda s: None)
     assert got == ["https://docs.polymarket.com/x"] and r["stats"] == {"urls": 3, "ok": 1}
+
+
+def test_probe_posts_json_to_allowed_settle_sources():
+    got = []
+
+    def fetch(url, method="GET", body=None):
+        got.append((url, method, body))
+        return 200, "{}"
+    r = xv.probe(dict(urls=[{"url": "https://charts.youtube.com/youtubei/v1/browse", "method": "POST", "json": {"a": 1}},
+                            {"url": "https://rollcall.com/x", "method": "DELETE"}]), fetch=fetch, sleep=lambda s: None)
+    assert got == [("https://charts.youtube.com/youtubei/v1/browse", "POST", {"a": 1})] and r["stats"] == {"urls": 2, "ok": 1}
