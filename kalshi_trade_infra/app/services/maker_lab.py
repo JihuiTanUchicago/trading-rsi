@@ -41,7 +41,7 @@ import json
 import math
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.research import stats
 from app.adapters.llm.llm import ModelFn, Usage, ask_json
@@ -325,6 +325,22 @@ def judge_confirm(c: Dict, forward: ForwardBook, book: ForwardBook, evaluate: Ca
 # on settled P&L, which is the number a live account sees. Read-only: it gates nothing.
 TRACK_SIZES = (10.0,)
 
+# Hand-built variants scored forward on settled P&L only, from a start fixed when they were added
+# (preregistered: the hours before ``start`` chose them, so only later hours count). Each policy is
+# frozen at its full sized form; ``why`` says what in-sample replay picked it.
+_R51_SIZE10 = {"series": "KXBTC", "fair_source": "spot", "move_window_s": 10, "rewarded_only": False, "back_off": True, "contract_loss_limit": 2.0, "improve_min_spread_ticks": 10, "max_secs_to_close": 3600.0, "max_touch_size": 900.0, "mid_band": [0.03, 0.97], "min_edge": 0.02, "pull_before_close_s": 1200.0, "pull_cooldown_s": 20.0, "pull_move_bp": 15.0, "skew_ticks": 10, "quote_size": 10.0, "max_inventory": 10.0}
+# Added 2026-12-06. In-sample replay of 264 hours (11-25 00Z to 12-06 00Z) at size 10: r5.1 as confirmed
+# settled +$75.8 (hourly sd $5.01, t 0.93). Unwinding held inventory inside the pull window at 0 edge:
+# +$68.9 (sd $2.44, t 1.74); pulling at 30 min plus that unwind: +$62.5 (sd $1.79, t 2.14). Neither beats
+# the base on total (differences t -0.09 and -0.17); both halve the hourly swing. Judged forward from
+# 12-06 07Z; the rule written down with them: at 240 forward hours, settled P&L > 0 with t >= 2.
+REGISTERED: Tuple[Dict, ...] = (
+    {"series": "KXBTC", "name": "r5.1 size10 unwind0", "start": 1796540400,
+     "policy": dict(_R51_SIZE10, unwind_until_close_s=60.0, unwind_min_edge=0.0)},
+    {"series": "KXBTC", "name": "r5.1 size10 pull1800 unwind0", "start": 1796540400,
+     "policy": dict(_R51_SIZE10, pull_before_close_s=1800.0, unwind_until_close_s=60.0, unwind_min_edge=0.0)},
+)
+
 
 class TrackBook:
     """Scored hours per (series, hash, size): {"tracks": {"<series>|<hash>|<size>": {...}}}."""
@@ -370,8 +386,10 @@ def track_summary(rows: Sequence[Dict]) -> Dict:
 
 
 def track(runs: Sequence[Dict], confirm: ForwardBook, book: TrackBook, evaluate: Callable[..., List[Dict]],
-          archived_to: datetime, limit: int, workers: int = 1, log: Callable[[str], None] = print) -> List[Dict]:
-    """Score up to ``limit`` not-yet-scored archived hours per confirmed policy and size, oldest first."""
+          archived_to: datetime, limit: int, workers: int = 1, log: Callable[[str], None] = print,
+          registered: Sequence[Dict] = REGISTERED) -> List[Dict]:
+    """Score up to ``limit`` not-yet-scored archived hours per confirmed policy and size, oldest first,
+    and the same for each preregistered variant (REGISTERED) from its own start."""
     policies = {}
     for run in runs:
         for r in (run.get("results") or {}).values():
@@ -399,6 +417,23 @@ def track(runs: Sequence[Dict], confirm: ForwardBook, book: TrackBook, evaluate:
             book.save()
             log("track %s %s size %g: +%d hours, %s" % (e["series"], e["name"], size, len(todo), tr["summary"]))
             out.append({"key": key, "added": len(todo), "summary": tr["summary"]})
+    for reg in registered:
+        policy = reg["policy"]
+        key = "%s|%s|%g" % (reg["series"], _policy_hash(policy), policy["quote_size"])
+        tr = book.doc["tracks"].setdefault(key, {"series": reg["series"], "name": reg["name"],
+                                                 "hash": _policy_hash(policy), "size": policy["quote_size"],
+                                                 "start": int(reg["start"]), "registered": True, "hours": {}})
+        todo = [t for t in range(tr["start"], int(archived_to.timestamp()), 3600) if str(t) not in tr["hours"]][:limit]
+        if not todo:
+            continue
+        rows = evaluate(policy, [datetime.fromtimestamp(t, timezone.utc) for t in todo], workers=workers)
+        for t, r in zip(todo, rows):
+            tr["hours"][str(t)] = r
+        tr["summary"] = track_summary([tr["hours"][k] for k in sorted(tr["hours"], key=int)])
+        tr["at"] = int(time.time())
+        book.save()
+        log("track registered %s %s: +%d hours, %s" % (reg["series"], reg["name"], len(todo), tr["summary"]))
+        out.append({"key": key, "added": len(todo), "summary": tr["summary"]})
     return out
 
 

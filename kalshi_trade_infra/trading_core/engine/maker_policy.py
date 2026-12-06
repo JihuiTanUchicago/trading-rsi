@@ -43,6 +43,8 @@ KNOBS: Dict[str, Tuple[str, float, float]] = {
     "pull_cooldown_s": ("num", 1, 600),
     "max_touch_size": ("num", 1, 1e6),
     "contract_loss_limit": ("num", 0, 1e5),
+    "unwind_until_close_s": ("num", 0, 3600),
+    "unwind_min_edge": ("num", -0.05, 0.2),
 }
 REPLAY_KNOBS = {"fair_source": ("mid", "micro", "spot"), "move_window_s": (1, 10, 60)}
 DEFAULTS = {"series": "KXBTCD", "quote_size": 100.0, "max_inventory": 500.0, "fair_source": "mid", "move_window_s": 10,
