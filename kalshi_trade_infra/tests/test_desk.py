@@ -127,6 +127,17 @@ def test_bh_runs_over_both_tables_and_far_leads_park():
     assert book.lead_row(base, {"eta_days": None, "verdict": "fail"})["action"] == "stop"
 
 
+def test_new_series_are_reported_once(monkeypatch):
+    from app import desk_run as dr
+    store = {dr.PREFIX + "/series_seen.json": ["KXA"]}
+    monkeypatch.setattr(dr, "_json", lambda s3, k, gz=False: {"KXA": "Mentions", "KXB": "Mentions", "KXC": "Sports"} if k.endswith("series.json.gz") else store.get(k))
+    monkeypatch.setattr(dr, "_put_json", lambda s3, k, obj, content_type=None: store.__setitem__(k, obj))
+    assert dr.new_series(None) == {"Mentions": ["KXB"], "Sports": ["KXC"]}
+    assert dr.new_series(None) == {}
+    md = book.markdown(dict(new_series={"Mentions": ["KXB"]}))
+    assert "New series" in md and "KXB" in md
+
+
 def test_unsettled_markets_are_held_back():
     rows = [["B-1-X", int(T0 * 1000), 0.5, 1.0, 0]]
     m = _m("B-1-X", "B-1", "", close=T0 + 100)
