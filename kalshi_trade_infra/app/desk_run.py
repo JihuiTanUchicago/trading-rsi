@@ -155,6 +155,21 @@ def load_cells(s3, prefix: str = CELLS, dims=None) -> pd.DataFrame:
     return C
 
 
+def new_series(s3, write: bool = True) -> Dict[str, List[str]]:
+    """Series that appeared in the tape's series map since the last run, by category. Mention markets
+    for politicians and news shows stopped listing around 2026-11-11..18 (the desk's best mention
+    family); this is how the desk sees them, or anything like them, come back."""
+    now_map = _json(s3, PREFIX + "/series.json.gz", gz=True) or {}
+    seen = _json(s3, PREFIX + "/series_seen.json")
+    out: Dict[str, List[str]] = {}
+    if seen is not None:
+        for tk in sorted(set(now_map) - set(seen)):
+            out.setdefault(now_map[tk] or "Unknown", []).append(tk)
+    if write and now_map:
+        _put_json(s3, PREFIX + "/series_seen.json", sorted(set(now_map) | set(seen or [])))
+    return out
+
+
 def lead_table(lead: Dict) -> str:
     return "extra" if set(lead["dims"].split("/")) - set(ds.CELL_DIMS) else "main"
 
@@ -278,6 +293,10 @@ def main() -> None:
         rows.append(dict(s, **book.evaluate(s["id"], rep, dict(tally=tally))))
     for lead in ledger.values():
         rows.append(book.lead_row(lead, lead.get("forward") or {}, PARK_AFTER_DAYS))
+    try:
+        out["new_series"] = new_series(s3, write=not a.no_s3_write)
+    except Exception as e:  # noqa: BLE001 - a listing hiccup must not stop the book
+        log("new series failed: %r" % e)
     out.update(account=acct, mention_tally=tally, strategies=rows, scan=scan_info, dead=book.DEAD)
     md = book.markdown(out)
     if a.no_s3_write:

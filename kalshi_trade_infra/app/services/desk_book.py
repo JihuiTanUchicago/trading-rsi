@@ -194,5 +194,10 @@ def markdown(book: Dict) -> str:
             r["level"], r["group"], r["cell"], r["dims"], r.get("d_c") or 0, r.get("d_t") or 0, r.get("d_events") or 0,
             _r(r.get("d_taker_wins")), _r(r.get("d_priced_wins")), _r(r.get("d_volume_c"), 2),
             None if r.get("h_c") is None else round(r["h_c"], 2), None if r.get("h_t") is None else round(r["h_t"], 1)))
+    ns = book.get("new_series") or {}
+    if ns:
+        L += ["", "## New series since the last run", ""]
+        L += ["- **%s** (%d): %s" % (c, len(v), ", ".join(v[:25]) + (" ..." if len(v) > 25 else ""))
+              for c, v in sorted(ns.items(), key=lambda kv: (kv[0] != "Mentions", kv[0]))]
     L += ["", "## Dead (never re-test)", ""] + ["- %s: %s [%s]" % (d["family"], d["why"], d["ref"]) for d in DEAD]
     return "\n".join(L) + "\n"
