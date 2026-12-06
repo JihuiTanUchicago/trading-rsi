@@ -28,3 +28,37 @@ def test_trades_window_and_paging():
     r = xv.trades(dict(markets=["0xa"], start_ts=100, end_ts=1200), get=get, sleep=lambda s: None)
     t = r["files"]["0xa.json.gz"]["trades"]
     assert calls == [0, 500] and len(t) == 201 and t[0]["ts"] == 1000 and r["stats"]["trades"] == 201
+
+
+def test_process_records_failure_and_continues(monkeypatch):
+    import json as _json
+    store = {"research-watch/xvenue/requests/a.json": _json.dumps({"mode": "catalog"}).encode(),
+             "research-watch/xvenue/requests/b.json": _json.dumps({"mode": "nope"}).encode()}
+
+    class S3:
+        def get_paginator(self, _):
+            class P:
+                def paginate(self_, **kw):
+                    return [{"Contents": [{"Key": k, "LastModified": i} for i, k in enumerate(sorted(store)) if k.startswith(kw["Prefix"])]}]
+            return P()
+
+        def head_object(self, Bucket, Key):
+            if Key not in store:
+                raise KeyError(Key)
+
+        def get_object(self, Bucket, Key):
+            class B:
+                def read(self_):
+                    return store[Key]
+            return {"Body": B()}
+
+        def put_object(self, Bucket, Key, Body, **kw):
+            store[Key] = Body
+
+    def boom(req):
+        raise RuntimeError("gamma down")
+    monkeypatch.setattr(xv, "catalog", boom)
+    done = xv.process(S3(), log=lambda *a: None)
+    assert done == ["b"]
+    assert _json.loads(store["research-watch/xvenue/status/a.json"])["state"] == "failed"
+    assert "research-watch/xvenue/done/a.json" not in store and "research-watch/xvenue/done/b.json" in store

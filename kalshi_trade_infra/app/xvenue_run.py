@@ -6,6 +6,7 @@ request files, so a new pull needs no deploy:
 
     s3://<datalake>/research-watch/xvenue/requests/<id>.json    {"mode": "catalog" | "trades", ...}
     s3://<datalake>/research-watch/xvenue/done/<id>.json        stats, written when the request is finished
+    s3://<datalake>/research-watch/xvenue/status/<id>.json      running / failed (with the traceback) / done
     s3://<datalake>/research-watch/xvenue/out/<id>/...          the data
 
 Modes (every call is an unauthenticated GET; if Polymarket ever asks for a key the request fails, it is
@@ -141,15 +142,27 @@ def process(s3, log=print, deadline_s: float = DEADLINE_S) -> List[str]:
             break
         req = json.loads(s3.get_object(Bucket=BUCKET, Key=k)["Body"].read())
         log("request %s: %s" % (rid, req.get("mode")))
-        if req.get("mode") == "catalog":
-            res = catalog(req)
-        elif req.get("mode") == "trades":
-            res = trades(req, deadline=t0 + deadline_s)
-        else:
-            res = dict(files={}, stats=dict(error="unknown mode"))
+        s3.put_object(Bucket=BUCKET, Key="%s/status/%s.json" % (PREFIX, rid),
+                      Body=json.dumps(dict(state="running", started_at=time.time())).encode())
+        try:
+            if req.get("mode") == "catalog":
+                res = catalog(req)
+            elif req.get("mode") == "trades":
+                res = trades(req, deadline=t0 + deadline_s)
+            else:
+                res = dict(files={}, stats=dict(error="unknown mode"))
+        except Exception as e:  # noqa: BLE001 - the error is written where research can read it, then the next request runs
+            import traceback
+            s3.put_object(Bucket=BUCKET, Key="%s/status/%s.json" % (PREFIX, rid),
+                          Body=json.dumps(dict(state="failed", error=repr(e)[:500], trace=traceback.format_exc()[-3000:],
+                                               failed_at=time.time())).encode())
+            log("request %s failed: %r" % (rid, e))
+            continue
         for name, obj in res["files"].items():
             s3.put_object(Bucket=BUCKET, Key="%s/out/%s/%s" % (PREFIX, rid, name),
                           Body=gzip.compress(json.dumps(obj, default=str).encode()))
+        s3.put_object(Bucket=BUCKET, Key="%s/status/%s.json" % (PREFIX, rid),
+                      Body=json.dumps(dict(res["stats"], state="unfinished" if res["stats"].get("unfinished") else "done")).encode())
         if not res["stats"].get("unfinished"):
             s3.put_object(Bucket=BUCKET, Key="%s/done/%s.json" % (PREFIX, rid),
                           Body=json.dumps(dict(res["stats"], finished_at=time.time())).encode())
