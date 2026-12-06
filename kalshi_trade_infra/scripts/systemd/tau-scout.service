@@ -5,6 +5,6 @@ After=network-online.target
 Type=oneshot
 WorkingDirectory=/opt/kalshi
 Nice=15
-MemoryMax=1500M
+MemoryMax=2500M
 TimeoutStartSec=5400
 ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.rsi_scout --max-markets 60 --stale-hours 24 >> /opt/kalshi/logs/scout.log 2>&1'

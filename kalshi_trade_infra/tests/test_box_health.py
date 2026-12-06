@@ -129,10 +129,12 @@ def test_page_cache_at_the_cap_is_not_a_memory_problem_but_anon_is():
 
 
 def test_a_timer_job_failing_for_hours_escalates_to_a_page_once():
-    p = ("tau-scout.service|oom", "medium", "tau-scout.service was OOM-killed (MemoryMax 1500M)")
+    p = ("kalshi-tick-archiver.service|oom", "medium", "kalshi-tick-archiver.service was OOM-killed (MemoryMax 2G)")
     assert bh.escalate([p], {p[0]: 1000.0}, 1000.0 + 3600)[0][1] == "medium"        # 1h: its timer retries
     got = bh.escalate([p], {p[0]: 1000.0}, 1000.0 + bh.ESCALATE_S)[0]
     assert got[1] == "high" and "still failing after 3h" in got[2]
+    research = ("tau-maker-lab.service|oom", "medium", "tau-maker-lab.service was OOM-killed (MemoryMax 4096M)")
+    assert bh.escalate([research], {research[0]: 0.0}, 10 ** 6)[0][1] == "medium"   # research never pages
     kern = ("kernel-oom|5", "medium", "kernel OOM killer: x")
     assert bh.escalate([kern], {kern[0]: 0.0}, 10 ** 6)[0][1] == "medium"
 
@@ -189,3 +191,12 @@ def test_grow_root_fills_a_grown_volume_and_is_a_noop_otherwise():
     ext4 = _json.loads(_json.dumps(LSBLK))
     ext4["blockdevices"][0]["children"][0]["fstype"] = "ext4"
     assert bh.grow_plan(bh._lsblk(lambda *a, **k: R(_json.dumps(ext4))))[3] == "ext4"
+
+
+def test_a_failed_money_path_timer_pages_at_once_research_timers_only_warn():
+    base = {"Type": "simple", "ActiveState": "failed", "Result": "exit-code", "MemoryMax": "infinity",
+            "TriggeredBy": "x.timer"}
+    pilot = bh.unit_problems(dict(base, Id="tau-mention-pilot.service"), None)
+    guard = bh.unit_problems(dict(base, Id="tau-order-guard.service"), None)
+    lab = bh.unit_problems(dict(base, Id="tau-maker-lab.service", Result="oom-kill"), None)
+    assert pilot[0][1] == "high" and guard[0][1] == "high" and lab[0][1] == "medium"
