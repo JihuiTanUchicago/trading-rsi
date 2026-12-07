@@ -44,3 +44,19 @@ def test_failed_fetch_is_recorded_not_raised():
     w = sw.Watch([dict(name="v", url="https://vercel.com/a")], fetch=boom, put=None, now=lambda: 1.0)
     r = w.run_one(w.sources[0])
     assert r["status"] is None and "down" in r["body"] and w.stats["errors"] == 1
+
+
+def test_kalshi_series_source_saves_book_rows_on_change():
+    books = iter([[{"ticker": "KXRT-X-55", "yes_bid_dollars": "0.40", "yes_bid_size_fp": "10", "yes_ask_dollars": "0.44",
+                    "yes_ask_size_fp": "5", "last_price_dollars": "0.42", "volume_fp": "100"}],
+                  [{"ticker": "KXRT-X-55", "yes_bid_dollars": "0.40", "yes_bid_size_fp": "10", "yes_ask_dollars": "0.44",
+                    "yes_ask_size_fp": "5", "last_price_dollars": "0.42", "volume_fp": "100"}]])
+    puts, clock = {}, [1765000000.0]
+    srcs = sw.merge_sources([], [dict(name="k", kalshi_series="KXRT", every_s=60), dict(name="bad", kalshi_series="x; rm")])
+    assert [s["name"] for s in srcs] == ["k"]
+    w = sw.Watch(srcs, put=lambda k, b: puts.__setitem__(k, b), now=lambda: clock[0], kalshi=lambda s: next(books))
+    r1 = w.run_one(srcs[0])
+    clock[0] += 61
+    r2 = w.run_one(srcs[0])
+    assert r1["matches"] == [["KXRT-X-55", 0.40, 10.0, 0.44, 5.0, 0.42, 100.0]] and r1["changed"] and not r2["changed"]
+    assert len([k for k in puts if "/raw/k/" in k]) == 1 and w.stats["ok"] == 2
