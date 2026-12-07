@@ -13,6 +13,9 @@ Sources = DEFAULT_SOURCES, merged by name with s3://<datalake>/research-watch/se
 CONFIG_S, so a new source needs no deploy. A source is
     {"name", "url", "method": "GET"|"POST", "json": body, "every_s": 300,
      "fast_every_s": 60, "fast_utc": ["23:00", "01:15"], "extract": [regex, ...]}
+A source may instead be {"name", "kalshi_series": "KXRT", "every_s": 120}: the public top of book (bid, ask,
+sizes, last, volume) of every open market of that Kalshi series, through data_pipeline.common, so a forward
+test can price the market at the moment the settle source changed.
 "url" may hold {today} / {yesterday} (UTC dates, YYYY-MM-DD). With "extract", only the regex matches are
 kept (for big HTML pages such as Rotten Tomatoes, where only the embedded score JSON matters).
 
@@ -72,11 +75,16 @@ DEFAULT_SOURCES: List[Dict] = [
     dict(name="or_models_day", url=_OR + "models?view=day", every_s=600),
     # Truth Social: Trump's public statuses (Mastodon API, no login) for post-count markets.
     dict(name="truth_trump", url="https://truthsocial.com/api/v1/accounts/107780257626128497/statuses?limit=40", every_s=300),
+    # Kalshi books of the series these sources settle, at the same cadence (Rotten Tomatoes score ladders).
+    dict(name="kalshi_KXRT", kalshi_series="KXRT", every_s=120),
+    dict(name="kalshi_KXRTTV", kalshi_series="KXRTTV", every_s=300),
 ]
 RT_EXTRACT = [r'"criticsScore":\{[^{}]*\}', r'"audienceScore":\{[^{}]*\}']
 
 
 def allowed(src: Dict) -> bool:
+    if src.get("kalshi_series"):
+        return bool(re.fullmatch(r"[A-Z0-9]{2,40}", str(src["kalshi_series"])))
     u = urlparse(src.get("url") or "")
     return u.scheme == "https" and u.hostname in HOSTS and (src.get("method") or "GET").upper() in ("GET", "POST")
 
@@ -115,6 +123,29 @@ def render(url: str, now: datetime) -> str:
         "{yesterday}", (now - timedelta(days=1)).strftime("%Y-%m-%d"))
 
 
+def book_rows(markets: List[Dict]) -> List[List]:
+    """[ticker, yes_bid, bid size, yes_ask, ask size, last, volume] per market, sorted (stable for change detection)."""
+    from app.services.ladder_watch import quote
+
+    def f(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    out = []
+    for m in markets:
+        b, bs, a, as_ = quote(m)
+        last = f(m.get("last_price_dollars"))
+        out.append([m.get("ticker"), b, bs, a, as_, last if last is not None else f(m.get("last_price")),
+                    f(m.get("volume_fp")) if m.get("volume_fp") is not None else f(m.get("volume"))])
+    return sorted(out, key=lambda r: str(r[0]))
+
+
+def default_kalshi(series: str) -> List[Dict]:
+    from data_pipeline.common import fetch_open_markets
+    return fetch_open_markets(series, max_pages=5)
+
+
 def default_fetch(url: str, method: str = "GET", body=None) -> Tuple[Optional[int], str]:
     import requests
     r = requests.request(method, url, json=body, timeout=30,
@@ -124,8 +155,10 @@ def default_fetch(url: str, method: str = "GET", body=None) -> Tuple[Optional[in
 
 class Watch:
     def __init__(self, sources: List[Dict], fetch: Callable = default_fetch, put: Optional[Callable] = None,
-                 now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep, log=print) -> None:
+                 now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep, log=print,
+                 kalshi: Callable[[str], List[Dict]] = default_kalshi) -> None:
         self.sources, self.fetch, self.put, self.now, self.sleep, self.log = sources, fetch, put, now, sleep, log
+        self.kalshi = kalshi
         self.next_at: Dict[str, float] = {}
         self.last_hash: Dict[str, str] = {}
         self.index: Dict[str, List] = {}
@@ -142,8 +175,15 @@ class Watch:
         t = self.now()
         dt = datetime.fromtimestamp(t, timezone.utc)
         self.next_at[src["name"]] = t + interval(src, dt)
-        url, method = render(src["url"], dt), (src.get("method") or "GET").upper()
         self.stats["fetches"] += 1
+        if src.get("kalshi_series"):
+            try:
+                st, rows = 200, book_rows(self.kalshi(src["kalshi_series"]))
+            except Exception as e:  # noqa: BLE001 - recorded in the index, the next source runs
+                st, rows = None, [repr(e)[:500]]
+            return self._record(src, t, dt, dict(ts=round(t, 3), series=src["kalshi_series"], status=st, matches=rows),
+                                json.dumps(rows))
+        url, method = render(src["url"], dt), (src.get("method") or "GET").upper()
         try:
             st, body = (self.fetch(url, method, src.get("json")) if method == "POST" or src.get("json") is not None
                         else self.fetch(url))
@@ -161,6 +201,12 @@ class Watch:
         else:
             rec["body"] = body
             content = body
+        return self._record(src, t, dt, rec, content)
+
+    def _record(self, src: Dict, t: float, dt: datetime, rec: Dict, content: str) -> Dict:
+        st = rec["status"]
+        if src.get("kalshi_series"):
+            self.stats["ok" if st == 200 else "errors"] += 1
         h = hashlib.sha1(("%s|%s" % (st, content)).encode()).hexdigest()[:16]
         changed = h != self.last_hash.get(src["name"])
         self.last_hash[src["name"]] = h
