@@ -118,3 +118,16 @@ def test_api_limits_readout_keeps_errors_per_endpoint():
             raise RuntimeError("GET failed 404")
     got = run.api_limits(A())
     assert got["limits"]["usage_tier"] == "basic" and "404" in got["volume_progress"]["error"]
+
+
+def test_the_readout_counts_every_distinct_order_checked_this_run():
+    api = FakeApi([order("m1", "mp-a"), order("x9", "mpx-a")])
+    g, _, _, _ = make(api, enforce=False)
+    g.step()
+    rep = g.step()
+    assert rep["seen_this_run"] == {"exit": 1, "ok": 1}
+
+
+def test_enforcement_is_the_default():
+    import inspect
+    assert 'os.getenv("TAU_ORDER_GUARD_ENFORCE", "1")' in inspect.getsource(run.main)
