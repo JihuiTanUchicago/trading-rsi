@@ -2,9 +2,10 @@
 every shard and compare them with what our live paths think is resting (app.services.order_guard).
 
 Modes (env, /opt/kalshi/.env.app):
-- TAU_ORDER_GUARD_ENFORCE=0 (default): observe only. Ghosts are reported as "would cancel", nothing is
-  sent to Kalshi.
-- TAU_ORDER_GUARD_ENFORCE=1: ghosts past the grace are cancelled, routed by market_ticker. A ghost that
+- TAU_ORDER_GUARD_ENFORCE=0: observe only. Ghosts are reported as "would cancel", nothing is sent to Kalshi.
+- TAU_ORDER_GUARD_ENFORCE=1 (default since 2026-12-08, after observe mode ran 12-03..12-08 with 0 ghosts,
+  including the pilot's first live call since deploy, Toll Brothers earnings, ~118 orders): ghosts past
+  the grace are cancelled, routed by market_ticker. A ghost that
   survives MAX_CANCEL_TRIES cancels turns the shared kill switch on (TAU_ORDER_GUARD_AUTO_KILL=0 turns that
   off) and sends one urgent alert.
 
@@ -102,6 +103,7 @@ class Guard:
         self.cancels = 0
         self.last: Dict = {}
         self.limits: Optional[Dict] = None
+        self.seen: Dict[str, set] = {}   # distinct order ids per verdict kind this run: proof of what was checked
 
     def _note_ghost(self, v: og.Verdict, action: str) -> None:
         if v.order_id in self.logged:
@@ -120,6 +122,8 @@ class Guard:
         known = load_known(self.cur_fn(), kill_on)
         verdicts = og.review(resting_orders(self.api), known, now)
         ghosts = [v for v in verdicts if v.kind == og.GHOST]
+        for v in verdicts:
+            self.seen.setdefault(v.kind, set()).add(v.order_id)
         self.tries.forget_gone(v.order_id for v in ghosts)
         stuck = self.tries.stuck(v.order_id for v in ghosts) if self.enforce else []
         for v in ghosts:
@@ -151,7 +155,7 @@ class Guard:
                    ghosts_now=[v.as_dict() for v in ghosts], stuck=stuck,
                    foreign_now=[v.as_dict() for v in verdicts if v.kind == og.FOREIGN],
                    passes=self.passes, cancels_this_run=self.cancels, ghost_log=self.ghost_log,
-                   api_limits=self.limits)
+                   api_limits=self.limits, seen_this_run={k: len(v) for k, v in sorted(self.seen.items())})
         self.last = rep
         if self.put is not None:
             try:
@@ -195,7 +199,7 @@ def main() -> None:
     user_id = int(os.getenv("TAU_ORDER_GUARD_USER", "1"))
     run_s = float(os.getenv("TAU_ORDER_GUARD_RUN_S", "3300"))
     poll_s = float(os.getenv("TAU_ORDER_GUARD_POLL_S", "20"))
-    enforce = os.getenv("TAU_ORDER_GUARD_ENFORCE", "0") == "1"
+    enforce = os.getenv("TAU_ORDER_GUARD_ENFORCE", "1") == "1"
     auto_kill = os.getenv("TAU_ORDER_GUARD_AUTO_KILL", "1") == "1"
     conn = get_db_conn()
     key = get_kalshi_key(conn.cursor(), user_id)
