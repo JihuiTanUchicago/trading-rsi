@@ -46,7 +46,7 @@ DATA_API_V2 = os.getenv("TAU_POLYMARKET_DATA_API_V2", DATA_API + "/v2")
 PROBE_HOSTS = ("docs.polymarket.com", "data-api.polymarket.com", "gamma-api.polymarket.com", "clob.polymarket.com",
                # settle sources of Kalshi markets (public pages, no login): Truth Social counts, YouTube charts
                "rollcall.com", "www.rollcall.com", "truthsocial.com", "charts.youtube.com", "www.youtube.com",
-               "vercel.com", "openrouter.ai", "www.rottentomatoes.com")
+               "vercel.com", "openrouter.ai", "www.rottentomatoes.com", "site.api.espn.com")
 PROBE_MAX_BODY = 2_000_000
 PAUSE_S = 0.35
 PAGE = 500

@@ -60,3 +60,10 @@ def test_kalshi_series_source_saves_book_rows_on_change():
     r2 = w.run_one(srcs[0])
     assert r1["matches"] == [["KXRT-X-55", 0.40, 10.0, 0.44, 5.0, 0.42, 100.0]] and r1["changed"] and not r2["changed"]
     assert len([k for k in puts if "/raw/k/" in k]) == 1 and w.stats["ok"] == 2
+
+
+def test_default_score_and_game_sources_pass_the_allowlist():
+    names = {s["name"]: s for s in sw.merge_sources(sw.DEFAULT_SOURCES, [])}
+    assert names["espn_ncaamb"]["url"] == ("https://site.api.espn.com/apis/site/v2/sports/basketball/"
+                                           "mens-college-basketball/scoreboard?groups=50&limit=400")
+    assert {"espn_nba", "espn_nhl", "espn_nfl", "espn_ncaaf", "kalshi_KXNBAGAME", "kalshi_KXNCAAMBGAME"} <= set(names)

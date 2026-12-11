@@ -48,7 +48,9 @@ from urllib.parse import urlparse
 BUCKET = os.getenv("DATALAKE_BUCKET", "kalshi-trade-datalake-568386354218-us-east-1")
 PREFIX = "research-watch/settle-watch"
 HOSTS = ("vercel.com", "openrouter.ai", "www.rottentomatoes.com", "truthsocial.com", "rollcall.com",
-         "www.rollcall.com", "charts.youtube.com", "www.youtube.com")
+         "www.rollcall.com", "charts.youtube.com", "www.youtube.com",
+         # public keyless scoreboard (Todd 2026-12-11: sports score feed for research only)
+         "site.api.espn.com")
 RUN_S = float(os.getenv("TAU_SETTLE_WATCH_RUN_S", str(4 * 3600)))
 TICK_S = 10.0
 CONFIG_S = 900.0
@@ -59,6 +61,10 @@ PAUSE_S = 0.5
 _VERCEL = "https://vercel.com/api/ai/v5/gateway-model-leaderboard?groupBy=%s&from={%s}&to={%s}"
 _OR = "https://openrouter.ai/api/frontend/v1/public/stats/rankings/"
 _DAY_END = ["23:00", "01:15"]
+_ESPN = "https://site.api.espn.com/apis/site/v2/sports/%s/scoreboard%s"
+_ESPN_LEAGUES = [("nba", ("basketball/nba", "")), ("ncaamb", ("basketball/mens-college-basketball", "?groups=50&limit=400")),
+                 ("nhl", ("hockey/nhl", "")), ("nfl", ("football/nfl", "")), ("ncaaf", ("football/college-football", ""))]
+_GAME_SERIES = ["KXNBAGAME", "KXNCAAMBGAME", "KXNHLGAME", "KXNFLGAME", "KXNCAAFGAME"]
 DEFAULT_SOURCES: List[Dict] = [
     # Vercel AI gateway: lab shares (KX*VREQ/VSPEND daily) and open-weights share (KXOPENSOURCESHARE). The current
     # UTC day is a live partial row; yesterday's row is watched for late changes. Close is 04:59Z / 14:00Z next day.
@@ -78,6 +84,9 @@ DEFAULT_SOURCES: List[Dict] = [
     # Kalshi books of the series these sources settle, at the same cadence (Rotten Tomatoes score ladders).
     dict(name="kalshi_KXRT", kalshi_series="KXRT", every_s=120),
     dict(name="kalshi_KXRTTV", kalshi_series="KXRTTV", every_s=300),
+    # Live scores (research only, Todd 2026-12-11): when a game goes final vs when Kalshi game markets reach 97c+.
+    *[dict(name="espn_" + k, url=_ESPN % path, every_s=30) for k, path in _ESPN_LEAGUES],
+    *[dict(name="kalshi_" + s, kalshi_series=s, every_s=30) for s in _GAME_SERIES],
 ]
 RT_EXTRACT = [r'"criticsScore":\{[^{}]*\}', r'"audienceScore":\{[^{}]*\}']
 
