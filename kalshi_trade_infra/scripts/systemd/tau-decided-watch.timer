@@ -1,0 +1,8 @@
+[Unit]
+Description=Decided Vercel markets paper tick every 2 minutes, 00:02-13:58Z (app.decided_watch_run skips outside the window).
+[Timer]
+OnCalendar=*-*-* 00..13:00/2:20
+AccuracySec=10s
+Unit=tau-decided-watch.service
+[Install]
+WantedBy=timers.target
