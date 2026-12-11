@@ -53,6 +53,7 @@ SUFFIXES = ("-recorder.service",)
 NEVER_HEAL = {"recursive-engine.service", "tau-mention-pilot.service", "tau-btc-maker-pilot.service",
               "tau-order-guard.service", "kalshi-live-engine.service"}
 MONEY_TIMERS = {"tau-mention-pilot.service", "tau-order-guard.service", "tau-btc-maker-pilot.service",
+                "tau-decided-live.service",
                 "kalshi-alerter.service", "tau-watchdog.service"}
 HEAL_COOLDOWN_S = float(os.getenv("TAU_HEALTH_HEAL_COOLDOWN_S", "1800"))
 MEM_WARN = float(os.getenv("TAU_HEALTH_MEM_WARN", "0.90"))   # peak or current over this share of MemoryMax

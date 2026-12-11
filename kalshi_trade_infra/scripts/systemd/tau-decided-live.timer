@@ -1,0 +1,8 @@
+[Unit]
+Description=Decided Vercel markets live tick every 3 minutes, 00:01-13:58Z (the 04:58 and 13:58 ticks cancel what is left).
+[Timer]
+OnCalendar=*-*-* 00..13:01/3:40
+AccuracySec=5s
+Unit=tau-decided-live.service
+[Install]
+WantedBy=timers.target

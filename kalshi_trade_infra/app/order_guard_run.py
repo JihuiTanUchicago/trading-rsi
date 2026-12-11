@@ -36,8 +36,13 @@ def maker_live() -> bool:
             and os.getenv("APP_LIVE_TRADING_ENABLED") == "1")
 
 
+def decided_live() -> bool:
+    """app.decided_live_run.enabled(), read here without importing the pilot."""
+    return os.getenv("TAU_DECIDED_LIVE_ENABLED") == "1" and os.getenv("APP_LIVE_TRADING_ENABLED") == "1"
+
+
 def load_known(cur, kill_on: bool) -> og.Known:
-    k = og.Known(maker_live=maker_live(), kill_switch=kill_on)
+    k = og.Known(maker_live=maker_live(), decided_live=decided_live(), kill_switch=kill_on)
     try:
         cur.execute("SELECT order_id, status FROM app_mention_pilot_orders WHERE placed_at >= NOW() - INTERVAL 30 DAY")
         for r in cur.fetchall():
