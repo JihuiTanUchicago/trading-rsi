@@ -28,6 +28,7 @@ MAX_CANCEL_TRIES = 2      # a ghost still resting after this many cancels: cance
 MENTION_PREFIX = "mp-"    # app.services.mention_pilot.CLIENT_PREFIX
 MENTION_EXIT_PREFIX = "mpx-"   # mention_pilot.EXIT_PREFIX: bids that close a NO position (reduce risk)
 MAKER_PREFIX = "tbm-"     # app.btc_maker_pilot_run.CLIENT_PREFIX
+DECIDED_PREFIX = "dv-"    # app.services.decided_live.CLIENT_PREFIX (decided Vercel markets pilot)
 
 OK, GHOST, EXIT, FOREIGN, YOUNG = "ok", "ghost", "exit", "foreign", "young"
 
@@ -40,6 +41,7 @@ class Known:
     engine_sent: Set[str] = field(default_factory=set)         # client ids of intents still 'sent'
     engine_all: Set[str] = field(default_factory=set)          # client ids of every intent
     maker_live: bool = False                                   # the BTC maker is allowed real orders
+    decided_live: bool = False                                 # the decided-markets pilot is allowed real orders
     kill_switch: bool = False
 
 
@@ -86,6 +88,8 @@ def path_of(client_order_id: str, known: Known) -> Optional[str]:
         return "mention"
     if c.startswith(MAKER_PREFIX):
         return "maker"
+    if c.startswith(DECIDED_PREFIX):
+        return "decided"
     if c and c in known.engine_all:
         return "engine"
     return None
@@ -122,6 +126,8 @@ def classify(order: Dict, known: Known, now: float) -> Verdict:
         return v(GHOST, "mention prefix but no pilot row")
     if path == "maker":
         return v(OK, "BTC maker live") if known.maker_live else v(GHOST, "BTC maker is not live")
+    if path == "decided":
+        return v(OK, "decided pilot live") if known.decided_live else v(GHOST, "decided pilot is not live")
     # engine orders are immediate-or-cancel: one resting past the grace is never what the engine meant
     if coid in known.engine_sent:
         return v(GHOST, "engine intent still 'sent' but its IOC order rests")
