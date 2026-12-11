@@ -1,0 +1,10 @@
+[Unit]
+Description=PAPER watcher for decided Vercel AI-share markets (app.decided_watch_run): public Vercel leaderboard + public Kalshi /markets, plan to S3 research-watch/decided/. Never places an order. Runs on the WEB box.
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kalshi
+Nice=15
+MemoryMax=300M
+TimeoutStartSec=5min
+ExecStart=/bin/bash -c 'set -a; . /opt/kalshi/.env.aws; . /opt/kalshi/.env.app; set +a; unset AWS_PROFILE; exec /opt/kalshi/.venv313/bin/python -u -m app.decided_watch_run >> /opt/kalshi/logs/decided_watch.log 2>&1'
