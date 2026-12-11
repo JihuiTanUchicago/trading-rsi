@@ -73,12 +73,26 @@ class Pilot:
             state.setdefault(k, {})
         state.setdefault("halted", False)
         self.marks: Dict[str, Optional[float]] = {}
+        self.exchange_resting: set = set()
+        self.strays: List[Dict] = []
 
     # -- bookkeeping ------------------------------------------------------------------------------
+
+    def read_strays(self) -> None:
+        """Every resting order on the exchange, and ours ("dv-") that the state does not know (a lost S3
+        write, a reply without an order id). Strays count against the $30 and block their market."""
+        page = self.api.private("/trade-api/v2/portfolio/orders", {"status": "resting", "limit": 200})
+        self.exchange_resting = set()
+        self.strays = []
+        for o in page.get("orders") or []:
+            self.exchange_resting.add(o.get("order_id"))
+            if str(o.get("client_order_id") or "").startswith(dl.CLIENT_PREFIX) and o.get("order_id") not in self.state["orders"]:
+                self.strays.append(o)
 
     def sync(self) -> None:
         orders = self.state["orders"]
         if not orders:
+            self.read_strays()
             return
         min_ts = int(min(o["placed_ts"] for o in orders.values())) - 60
         cursor = None
@@ -103,10 +117,8 @@ class Pilot:
             cursor = page.get("cursor")
             if not cursor:
                 break
-        resting = set()
-        page = self.api.private("/trade-api/v2/portfolio/orders", {"status": "resting", "limit": 200})
-        for o in page.get("orders") or []:
-            resting.add(o.get("order_id"))
+        self.read_strays()
+        resting = set(self.exchange_resting)
         for oid, o in orders.items():
             if o.get("status") == "resting" and oid not in resting:
                 o["status"] = "closed"
@@ -203,7 +215,7 @@ class Pilot:
             return dict(out, final=False)
         events = [(e, "%s|%s" % (metric, lab)) for e, lab, metric in dv.lab_events(day)] if minute <= LAB_END_MIN else []
         events.append((dv.oss_event(day), "tokens|Open Weights"))
-        done = dl.ordered_today(self.state, iso)
+        done = dl.ordered_today(self.state, iso) | {str(o.get("ticker")) for o in self.strays}
         cands: List[Dict] = []
         values: Dict[str, float] = {}
         ts = now.timestamp()
@@ -219,7 +231,9 @@ class Pilot:
                 if tk.startswith(ev + "-") and tk not in done and dl.tradable(m, ts, _ts(m.get("close_time"))):
                     cands.append(m)
                     values[tk] = cur.get(key)
-        budget = dl.room(self.state, money, self.cash())
+        budget = max(0.0, dl.room(self.state, money, self.cash()) - dl.stray_collateral(self.strays))
+        if self.strays:
+            self.log("%d resting dv- orders not in state: counted against the cap" % len(self.strays))
         rows = dl.safe_rows(dv.plan(cands, lambda m: values.get(m["ticker"]), qty=dl.QTY, budget=budget))
         for r in rows:
             coid = dl.CLIENT_PREFIX + uuid.uuid4().hex[:24]
@@ -231,6 +245,11 @@ class Pilot:
             resp = res.get("resp") or {}
             oid = (resp.get("order") or {}).get("order_id") or resp.get("order_id")
             if not oid:
+                # keep a closed record so this market is not tried again today; if it does rest, the
+                # next tick sees it as a stray and counts it
+                self.state["orders"]["noid-" + coid] = dict(client_order_id=coid, ticker=r["ticker"], side=r["side"],
+                                                            price=r["price"], qty=r["qty"], day=iso, placed_ts=ts,
+                                                            status="closed", filled=0.0)
                 self.log("place %s: no order id (%s)" % (r["ticker"], res.get("position_guard_blocked") or "?"))
                 continue
             self.state["orders"][oid] = dict(client_order_id=coid, ticker=r["ticker"], side=r["side"], price=r["price"],
@@ -293,7 +312,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         state = json.loads(s3.get_object(Bucket=BUCKET, Key=STATE_KEY)["Body"].read())
     except s3.exceptions.NoSuchKey:
-        state = {}
+        try:   # a readout without a state means the state was lost (and with it maybe "halted"): fail closed
+            s3.head_object(Bucket=BUCKET, Key=REPORT_KEY)
+            log("state missing but the pilot has run before: refusing to trade until it is restored")
+            return 1
+        except s3.exceptions.ClientError:
+            state = {}
     submit = position_guarded_submitter(make_submit(api), exchange_net_reader(creds))
     pilot = Pilot(api, submit, state, datetime.now(timezone.utc), kill=DbKillSwitch().is_on, log=log)
     try:

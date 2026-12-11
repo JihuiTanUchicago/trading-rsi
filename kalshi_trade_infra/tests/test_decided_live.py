@@ -25,6 +25,7 @@ class FakeApi:
     def __init__(self, markets):
         self.markets, self.placed, self.cancelled, self.resting, self.fills = markets, [], [], set(), []
         self.cash = 38.0
+        self.extra = []
 
     def public(self, path, params=None):
         if path == "/markets":
@@ -40,7 +41,7 @@ class FakeApi:
         if path.endswith("/fills"):
             return {"fills": self.fills}
         if path.endswith("/orders"):
-            return {"orders": [{"order_id": o, "client_order_id": "dv-x", "ticker": "T"} for o in self.resting]}
+            return {"orders": [{"order_id": o, "client_order_id": "dv-x", "ticker": "T"} for o in self.resting] + self.extra}
         if path.endswith("/balance"):
             return {"balance_breakdown": [{"exchange_index": 0, "balance": str(self.cash)}]}
         if path.endswith("/positions"):
@@ -161,3 +162,15 @@ def test_safe_rows_and_order_guard():
     now = datetime(2026, 12, 13, 0, 5, tzinfo=timezone.utc).timestamp()
     assert og.classify(order, k, now).kind == og.OK
     assert og.classify(order, og.Known(decided_live=False), now).kind == og.GHOST
+
+
+def test_stray_order_of_ours_blocks_its_market_and_counts():
+    api, state = FakeApi(books()), {}
+    api.extra = [{"order_id": "lost", "client_order_id": "dv-lost", "ticker": "KXANTHVREQ-12DEC26-T9P5", "side": "bid",
+                  "yes_price_dollars": "0.9700", "remaining_count_fp": "3.00"}]
+    api.cash = 6.0
+    for m in (4, 7):
+        out = pilot(api, state, datetime(2026, 12, 13, 0, m, 40, tzinfo=timezone.utc)).tick()
+    assert "KXANTHVREQ-12DEC26-T9P5" not in {b["ticker"] for b in api.placed}
+    assert out["budget"] == round(6.0 - 2.91, 2) and len(api.placed) == 1
+    assert dl.stray_collateral([{"side": "ask", "yes_price_dollars": "0.03", "remaining_count_fp": "3"}]) == 2.91

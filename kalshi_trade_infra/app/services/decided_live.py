@@ -73,6 +73,22 @@ def resting_collateral(state: Dict) -> float:
     return out
 
 
+def stray_collateral(orders: Iterable[Dict]) -> float:
+    """What resting exchange orders (raw /portfolio/orders rows) can cost: a bid holds its YES price, an
+    ask (a NO buy) holds 1 - its YES price."""
+    out = 0.0
+    for o in orders:
+        try:
+            yes = float(o.get("yes_price_dollars"))
+            rem = float(o.get("remaining_count_fp") or o.get("remaining_count") or 0)
+        except (TypeError, ValueError):
+            out += QTY * MAX_PRICE      # unreadable: assume the most one of our orders can hold
+            continue
+        per = (1.0 - yes) if str(o.get("side") or "") in ("ask", "no") else yes
+        out += rem * per
+    return out
+
+
 def room(state: Dict, money: Dict, cash: Optional[float]) -> float:
     """Dollars of new bids allowed now: the $30 cap less what is tied up, never more than shard-0 cash."""
     left = MAX_COLLATERAL_USD - resting_collateral(state) - money["open_cost"]
